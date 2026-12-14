@@ -16,6 +16,15 @@ class ScriptedInstaller extends ScriptedInstallBase
             " (profile_id, page_key) VALUES (1, 'toolsJnsPrintLabels')");
         parent::executeInstall();
     }
+    protected function executeUpgrade($oldVersion)
+    {
+        // Idempotent: adds any tables/columns newer code expects
+        // (e.g. tracking columns) without touching existing data.
+        if (!defined('IS_ADMIN_FLAG')) define('IS_ADMIN_FLAG', true);
+        require_once dirname(__DIR__) . '/admin/includes/classes/JnsPrintLabelsManager.php';
+        JnsPrintLabelsManager::ensureSchema();
+        parent::executeUpgrade($oldVersion);
+    }
     protected function executeUninstall()
     {
         global $db;

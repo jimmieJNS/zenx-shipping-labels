@@ -163,6 +163,20 @@ class JnsPrintLabelsManager
         $r = $db->Execute("SHOW COLUMNS FROM " . TABLE_ORDERS_STATUS_HISTORY . " LIKE 'track_id1'");
         return $has = !$r->EOF;
     }
+    /** True when tracking columns exist (older installs pre-tracking
+     *  may not have run the upgrade migration yet). */
+    public static function trackingSchemaReady()
+    {
+        global $db;
+        static $ready = null;
+        if ($ready !== null) return $ready;
+        if (!self::schemaExists()) return $ready = false;
+        foreach (['zenx_labels', 'zenx_freight_shipments'] as $t) {
+            $r = $db->Execute("SHOW COLUMNS FROM " . self::table($t) . " LIKE 'tracking_status'");
+            if ($r->EOF) return $ready = false;
+        }
+        return $ready = true;
+    }
     /** True while Ty Package Tracker plugin is enabled (it then owns the
      *  tracking column in admin/My Account; we must not duplicate it). */
     public static function tyTrackerActive()
@@ -718,6 +732,7 @@ class JnsPrintLabelsManager
     /** Returns ['ok'=>bool,'message'=>str] or null. Streams PDF for reprint/buy-print. */
     public static function handlePost($oID)
     {
+        if (self::schemaExists() && !self::trackingSchemaReady()) self::ensureSchema();
         if (!self::schemaExists()) return ['ok' => false, 'message' => 'Shipping Labels: plugin not installed (tables missing). Install via Plugin Manager.'];
         if (!self::allowed()) return ['ok' => false, 'message' => 'Shipping Labels: your admin profile is not allowed.'];
         if (!isset($_POST['securityToken']) || !hash_equals((string)($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
@@ -1624,6 +1639,7 @@ class JnsPrintLabelsManager
     {
         global $db;
         if (!self::schemaExists()) return ['checked' => 0, 'updated' => 0, 'errors' => 0];
+        if (!self::trackingSchemaReady()) return ['checked' => 0, 'updated' => 0, 'errors' => 0, 'schema_missing' => true];
         if (self::setting('tracking_enabled', '1') !== '1') {
             return ['checked' => 0, 'updated' => 0, 'errors' => 0, 'disabled' => true];
         }
@@ -2119,6 +2135,12 @@ class JnsPrintLabelsManager
 #zenx-print-labels .jns-pl-lowwarn{background:#fdecea!important;border:2px solid #b42318!important;color:#7a1a12!important;border-radius:8px!important;padding:10px 14px!important;font-weight:700!important;width:100%!important;box-sizing:border-box!important}
 #zenx-print-labels button.jns-pl-addfunds{font-size:16px!important;font-weight:800!important;padding:10px 20px!important;border-radius:8px!important;background:#1769c2!important;border:2px solid #0f4f94!important;color:#fff!important;cursor:pointer!important}
 #zenx-print-labels button.jns-pl-addfunds:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
+#zenx-print-labels td.jns-pl-action-cell{min-width:360px!important;vertical-align:middle!important}
+#zenx-print-labels .jns-pl-actions{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:8px!important}
+#zenx-print-labels .jns-pl-actions form{display:inline-flex!important;flex:0 0 auto!important;align-items:center!important;gap:0!important;margin:0!important}
+#zenx-print-labels .jns-pl-actions .btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;min-height:34px!important;padding:7px 14px!important;border-radius:7px!important;font-size:13px!important;font-weight:600!important;line-height:1.2!important;white-space:nowrap!important;box-shadow:none!important}
+#zenx-print-labels .jns-pl-actions .btn-danger{margin-left:14px!important}
+@media (max-width:900px){#zenx-print-labels td.jns-pl-action-cell{min-width:0!important}#zenx-print-labels .jns-pl-actions .btn-danger{margin-left:0!important}}
 </style>';
         $h .= '<div id="zenx-print-labels" style="border:1px solid #b6c6d6;border-radius:8px;padding:14px;margin:16px 0;background:#f4f8fc">';
         $h .= '<h3 style="margin-top:0">zenX Shipping Labels' . (self::demoMode() ? ' <span style="color:#b00">(DEMO MODE - no real labels)</span>' : '') . '</h3>';
@@ -2411,7 +2433,7 @@ class JnsPrintLabelsManager
                     $h .= '<tr><td>' . self::e(substr($row['created_at'], 0, 16)) . '</td><td>' . self::e($row['service']) .
                         '</td><td>' . self::e($row['bol_number']) . '</td><td>' . self::e($row['pro_number'] ?: 'pending') .
                         '</td><td>' . self::e($row['pickup_date']) . '</td><td>$' . number_format((float)$row['cost'], 2) .
-                        '</td><td>' . self::e($row['status']) . '</td><td>';
+                        '</td><td>' . self::e($row['status']) . '</td><td class="jns-pl-action-cell"><div class="jns-pl-actions">';
                     $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
                         '<input type="hidden" name="jns_pl_action" value="freight_reprint">' .
@@ -2429,7 +2451,7 @@ class JnsPrintLabelsManager
                             '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
                             '<button type="submit" class="btn btn-danger btn-xs">Cancel Freight</button></form>';
                     }
-                    $h .= '</td></tr>';
+                    $h .= '</div></td></tr>';
                 }
                 $h .= '</tbody></table>';
             }
@@ -2467,7 +2489,7 @@ class JnsPrintLabelsManager
                     '</td><td>$' . number_format((float)$lab['cost'], 2) .
                     '</td><td>' . self::e($lab['status']) .
                     (!empty($lab['customer_notified_at']) ? '<br><small>Emailed ' . self::e(substr((string)$lab['customer_notified_at'], 0, 10)) . '</small>' : '') .
-                    '</td><td>';
+                    '</td><td class="jns-pl-action-cell"><div class="jns-pl-actions">';
                 $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
                     '<input type="hidden" name="jns_pl_action" value="reprint">' .
@@ -2490,7 +2512,7 @@ class JnsPrintLabelsManager
                         '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                         '<button type="submit" class="btn btn-danger btn-xs">Void</button></form>';
                 }
-                $h .= '</td></tr>';
+                $h .= '</div></td></tr>';
             }
             $h .= '</tbody></table>';
         }

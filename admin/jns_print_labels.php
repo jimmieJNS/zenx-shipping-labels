@@ -112,7 +112,7 @@ tracking is verified; do not uninstall it (that deletes its carrier settings).</
 <label>Poll stale after (minutes) <input type="text" name="tracking_poll_minutes" size="5" value="<?php echo $val('tracking_poll_minutes','180'); ?>"></label>
 <label>Store URL override <input type="text" name="store_url" size="40" value="<?php echo $val('store_url',''); ?>" placeholder="https://yourstore.com/"></label></p>
 <p>Cron poll URL (run every 1–3 hours; keep secret):<br>
-<code><?php echo jpl_e(JnsPrintLabelsManager::trackingEndpointUrl() . '&action=poll'); ?></code></p>
+<code><?php echo jpl_e(JnsPrintLabelsManager::trackingEndpointUrl() . '&mode=poll'); ?></code></p>
 <p><button type="submit" class="btn btn-primary">Save Settings</button></p>
 </form>
 <form method="post" action="<?php echo zen_href_link(FILENAME_JNS_PRINT_LABELS); ?>" style="display:inline">
