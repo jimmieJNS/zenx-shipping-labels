@@ -8,6 +8,7 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 - Live rate quote, pick a service, confirm the exact cost, then buy
 - PDF label opens for printing; stored for reprint
 - Tracking number, carrier, service and cost saved on the order panel
+- On Shipped/Completed/Delivered orders the label/freight creator (and Add Funds) is hidden — tracking, reprint, void/BOL only. A Superuser (profile 1) can override with **Create another label**.
 - Optional mark-as-shipped (status auto-detected, or set your own ID)
   with tracking in order history
 - Void labels, audit log, admin-profile permissions (Superuser can
@@ -71,6 +72,39 @@ Freight Provider Account ID (blank = auto-discover), default class,
 pickup ready/close times. Demo mode mocks freight quotes/bookings/BOL
 with no API call and no real booking. A quote is not a locked rate;
 offers expire server-side, so book promptly or re-quote.
+
+## ShipStation tracking (replaces Ty Package Tracker)
+
+Buying a label saves tracking on the order (order-history `track_id`
+slot, same format Ty Package Tracker used), shows it in the customer's
+**My Account** order page and the Track Orders sidebox with a carrier
+link and live status, and emails the customer the tracking link.
+Status is kept current from ShipStation
+(`GET /v2/labels/{label_id}/track`) by:
+
+- **Poll** — cron URL in Tools > Shipping Labels (run every 1–3 hours),
+  Refresh buttons in the order panel / Tools page, and auto-refresh of
+  stale tracking when an admin opens the order.
+- **Webhook** — register the `track_event_v2` (+ freight) webhook from
+  Tools > Shipping Labels. Deliveries need the secret endpoint token
+  and RSA-SHA256 signature verification; status is always re-fetched
+  from the API, never trusted from the payload. If Cloudflare/a
+  firewall blocks ShipStation's POSTs, the poll is the backup.
+
+When tracking shows **Delivered** (and every package/freight shipment
+on the order is delivered), the order moves to the Delivered status,
+history is written, and the customer is emailed. Delivery-exception
+email is optional (off by default). Labels bought on the ShipStation
+website can be pulled in with **Import tracking from ShipStation** in
+the order panel.
+
+**Migrating from Ty Package Tracker:** install this plugin, verify
+tracking on a test/demo order, then **disable** Ty in Plugin Manager
+(do not uninstall — that deletes its carrier settings). This plugin
+then owns the Tracking column in My Account and admin order history,
+and old Ty `track_id` rows keep displaying. Nothing is deleted.
+Demo mode advances mock tracking (label created → in transit → out for
+delivery → delivered) with no API call and no customer email.
 
 ## Uninstall
 

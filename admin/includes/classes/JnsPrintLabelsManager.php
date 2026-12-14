@@ -4,6 +4,10 @@
  * Buy & print ShipStation API v2 parcel labels AND book LTL freight
  * from admin Orders > Edit. Quote first, confirm cost, then buy/book.
  * Demo mode = mock, no API call, no real label or freight booking.
+ * Tracking: ShipStation label tracking (poll + webhook), order-history
+ * track_id slots, My Account display, shipped/delivered customer email.
+ * Replaces Ty Package Tracker for ShipStation labels; old track_id
+ * history rows keep displaying after Ty is disabled.
  * @license GNU General Public License v2.0
  */
 class JnsPrintLabelsManager
@@ -105,6 +109,75 @@ class JnsPrintLabelsManager
             setting_value TEXT NULL,
             PRIMARY KEY (setting_key)
         ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        // Tracking columns (added 2026-12-14; idempotent for upgrades).
+        foreach ([
+            'carrier_code' => "VARCHAR(64) NOT NULL DEFAULT ''",
+            'tracking_status' => "VARCHAR(64) NOT NULL DEFAULT 'label_created'",
+            'tracking_detail' => "VARCHAR(255) NOT NULL DEFAULT ''",
+            'tracking_url' => "VARCHAR(512) NOT NULL DEFAULT ''",
+            'estimated_delivery' => "DATETIME NULL",
+            'actual_delivery' => "DATETIME NULL",
+            'last_event' => "VARCHAR(512) NOT NULL DEFAULT ''",
+            'last_event_at' => "DATETIME NULL",
+            'tracking_checked_at' => "DATETIME NULL",
+            'customer_notified_at' => "DATETIME NULL",
+            'delivered_notified_at' => "DATETIME NULL",
+        ] as $col => $def) {
+            self::addColumnIfMissing(self::table('zenx_labels'), $col, $def);
+        }
+        foreach ([
+            'tracking_status' => "VARCHAR(64) NOT NULL DEFAULT 'booked'",
+            'tracking_detail' => "VARCHAR(255) NOT NULL DEFAULT ''",
+            'estimated_delivery' => "DATETIME NULL",
+            'actual_delivery' => "DATETIME NULL",
+            'tracking_checked_at' => "DATETIME NULL",
+            'customer_notified_at' => "DATETIME NULL",
+            'delivered_notified_at' => "DATETIME NULL",
+        ] as $col => $def) {
+            self::addColumnIfMissing(self::table('zenx_freight_shipments'), $col, $def);
+        }
+        // Order-history tracking slots (same columns Ty Package Tracker
+        // uses). Created only if missing; existing Ty data is preserved.
+        if (defined('TABLE_ORDERS_STATUS_HISTORY')) {
+            for ($i = 1; $i <= 5; $i++) {
+                self::addColumnIfMissing(TABLE_ORDERS_STATUS_HISTORY, 'track_id' . $i,
+                    "VARCHAR(255) DEFAULT NULL");
+            }
+        }
+    }
+
+    private static function addColumnIfMissing($table, $column, $definition)
+    {
+        global $db;
+        $r = $db->Execute("SHOW COLUMNS FROM " . $table . " LIKE '" . zen_db_input($column) . "'");
+        if ($r->EOF) {
+            $db->Execute("ALTER TABLE " . $table . " ADD " . $column . " " . $definition);
+        }
+    }
+    public static function historyHasTrackColumns()
+    {
+        global $db;
+        static $has = null;
+        if ($has !== null) return $has;
+        if (!defined('TABLE_ORDERS_STATUS_HISTORY')) return $has = false;
+        $r = $db->Execute("SHOW COLUMNS FROM " . TABLE_ORDERS_STATUS_HISTORY . " LIKE 'track_id1'");
+        return $has = !$r->EOF;
+    }
+    /** True while Ty Package Tracker plugin is enabled (it then owns the
+     *  tracking column in admin/My Account; we must not duplicate it). */
+    public static function tyTrackerActive()
+    {
+        global $db;
+        static $active = null;
+        if ($active !== null) return $active;
+        $active = false;
+        $t = $db->Execute("SHOW TABLES LIKE '" . zen_db_input(self::table('plugin_control')) . "'");
+        if (!$t->EOF) {
+            $r = $db->Execute("SELECT status FROM " . self::table('plugin_control') .
+                " WHERE unique_key='PackageTracker' LIMIT 1");
+            if (!$r->EOF && (int)$r->fields['status'] === 1) $active = true;
+        }
+        return $active;
     }
 
     public static function setting($key, $default = '')
@@ -126,6 +199,7 @@ class JnsPrintLabelsManager
     private static function adminProfile()
     {
         global $db;
+        if (!defined('TABLE_ADMIN')) return 0;
         $id = (int)($_SESSION['admin_id'] ?? 0);
         if ($id <= 0) return 0;
         $r = $db->Execute("SELECT admin_profile FROM " . TABLE_ADMIN . " WHERE admin_id=" . $id . " LIMIT 1");
@@ -137,10 +211,38 @@ class JnsPrintLabelsManager
         $profile = self::adminProfile();
         return $profile === 1 || in_array($profile, $profiles, true);
     }
+    /** Order status name for display / shipped detection. */
+    public static function orderStatusName($statusId)
+    {
+        global $db;
+        if (!defined('TABLE_ORDERS_STATUS')) return '';
+        $r = $db->Execute("SELECT orders_status_name FROM " . TABLE_ORDERS_STATUS .
+            " WHERE orders_status_id=" . (int)$statusId . " ORDER BY language_id LIMIT 1");
+        return $r->EOF ? '' : (string)$r->fields['orders_status_name'];
+    }
+    /** Shipped / Completed / Delivered orders hide the label creator. */
+    public static function isShippedOrder(array $order)
+    {
+        $name = self::orderStatusName((int)($order['orders_status'] ?? 0));
+        if ($name !== '' && preg_match('/\b(shipped|completed|delivered)\b/i', $name)) return true;
+        $shipId = (int)self::setting('shipped_status_id', '');
+        return $shipId > 0 && (int)($order['orders_status'] ?? 0) === $shipId && $name === '';
+    }
+    /** Superuser (profile 1) override to create another label on a shipped order. */
+    public static function creatorOverride($oID)
+    {
+        return self::adminProfile() === 1 && !empty($_SESSION['jns_pl_creator_override_' . (int)$oID]);
+    }
+    public static function creatorHidden($oID, array $order)
+    {
+        return self::isShippedOrder($order) && !self::creatorOverride($oID);
+    }
     private static function adminName()
     {
         global $db;
+        if (!defined('TABLE_ADMIN')) return 'system';
         $id = (int)($_SESSION['admin_id'] ?? 0);
+        if ($id <= 0) return 'system';
         $r = $db->Execute("SELECT admin_name FROM " . TABLE_ADMIN . " WHERE admin_id=" . $id . " LIMIT 1");
         return $r->EOF ? '' : (string)$r->fields['admin_name'];
     }
@@ -625,6 +727,25 @@ class JnsPrintLabelsManager
         $data = self::orderData($oID);
         if (!$data) return ['ok' => false, 'message' => 'Shipping Labels: order not found.'];
 
+        if ($action === 'show_creator' || $action === 'hide_creator') {
+            if (self::adminProfile() !== 1) {
+                return ['ok' => false, 'message' => 'Shipping Labels: only a Superuser (profile 1) can override the shipped-order label creator.'];
+            }
+            if ($action === 'show_creator') {
+                $_SESSION['jns_pl_creator_override_' . (int)$oID] = 1;
+                self::audit($oID, 0, 'creator_override', 'Superuser showed label creator on shipped order');
+                return ['ok' => true, 'message' => 'Label creator shown for this shipped order (Superuser override).'];
+            }
+            unset($_SESSION['jns_pl_creator_override_' . (int)$oID]);
+            return ['ok' => true, 'message' => 'Label creator hidden again for this shipped order.'];
+        }
+        if (in_array($action, ['quote', 'buy', 'freight_quote', 'freight_book'], true) &&
+            self::creatorHidden($oID, $data['order'])) {
+            return ['ok' => false, 'message' => 'Shipping Labels: this order is already ' .
+                self::orderStatusName((int)$data['order']['orders_status']) .
+                ' — label creator is hidden. Use tracking/reprint/void below, or a Superuser can override to create another label.'];
+        }
+
         if ($action === 'add_funds') {
             global $db;
             $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
@@ -838,10 +959,15 @@ class JnsPrintLabelsManager
                     curl_close($ch);
                 }
             }
-            $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,service,tracking_number,cost,currency,status,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
+            $carrierKey = self::carrierKey((string)($rate['service_type'] ?? $rate['service_code'] ?? ''),
+                (string)($rate['carrier_id'] ?? ''));
+            $trackingUrl = self::trackingUrl($carrierKey, $tracking);
+            $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status,tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
                 (int)$oID . ",'" . zen_db_input($labelId) . "','" . zen_db_input($shipmentId) . "','" .
-                zen_db_input((string)$rate['carrier_id']) . "','" . zen_db_input((string)($rate['service_type'] ?? $rate['service_code'])) . "','" .
-                zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','" .
+                zen_db_input((string)$rate['carrier_id']) . "','" . zen_db_input($carrierKey) . "','" .
+                zen_db_input((string)($rate['service_type'] ?? $rate['service_code'])) . "','" .
+                zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','label_created','" .
+                zen_db_input($trackingUrl) . "','" .
                 zen_db_input(base64_encode($pdf)) . "','" . zen_db_input($idem) . "'," .
                 (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
             $rowId = (int)$db->Insert_ID();
@@ -849,16 +975,38 @@ class JnsPrintLabelsManager
             unset($_SESSION['jns_pl_quote_' . $oID]);
             unset($_SESSION['jns_pl_balance_cache']);
 
+            // Tracking: history slot (Ty format) + customer email link.
+            $labelRow = ['id' => $rowId, 'orders_id' => (int)$oID,
+                'tracking_number' => $tracking, 'carrier_code' => $carrierKey,
+                'service' => (string)($rate['service_type'] ?? $rate['service_code'] ?? ''),
+                'tracking_url' => $trackingUrl, 'estimated_delivery' => ''];
+            $emailed = false;
+            if (!empty($_POST['notify_tracking']) && !self::demoMode()) {
+                $emailed = self::sendTrackingEmail($oID, $labelRow, 'shipped');
+                if ($emailed) {
+                    $db->Execute("UPDATE " . self::table('zenx_labels') .
+                        " SET customer_notified_at=NOW() WHERE id=" . $rowId);
+                    self::audit($oID, $rowId, 'tracking_email_shipped', $tracking);
+                }
+            }
             if (!empty($_POST['mark_shipped'])) {
                 $statusId = (int)self::setting('shipped_status_id', '');
                 if ($statusId <= 0) $statusId = self::detectShippedStatusId();
                 $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
                     ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
-                $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY .
-                    " (orders_id,orders_status_id,date_added,customer_notified,comments) VALUES (" .
-                    (int)$oID . "," . $statusId . ",NOW(),0,'" .
-                    zen_db_input('Label purchased: ' . $rate['service_type'] . ' tracking ' . $tracking) . "')");
+                self::recordHistory($oID, $statusId,
+                    'Shipped: ' . $rate['service_type'] . ' tracking ' . $tracking .
+                    ($trackingUrl !== '' ? ' ' . $trackingUrl : '') .
+                    (self::demoMode() ? ' (DEMO label)' : ''),
+                    $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
                 self::audit($oID, $rowId, 'mark_shipped', 'status ' . $statusId);
+            } else {
+                $cur = self::orderRow($oID);
+                self::recordHistory($oID, (int)($cur['orders_status'] ?? 2),
+                    'Label purchased: ' . $rate['service_type'] . ' tracking ' . $tracking .
+                    ($trackingUrl !== '' ? ' ' . $trackingUrl : '') .
+                    (self::demoMode() ? ' (DEMO label)' : ''),
+                    $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
             }
             if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
             return ['ok' => true, 'message' => 'Label purchased: ' . $rate['service_type'] . ' $' .
@@ -882,7 +1030,7 @@ class JnsPrintLabelsManager
                 $res = self::api('PUT', '/v2/labels/' . urlencode($r->fields['label_id']) . '/void');
                 if (!$res['ok']) return ['ok' => false, 'message' => 'Shipping Labels void failed: ' . $res['error']];
             }
-            $db->Execute("UPDATE " . self::table('zenx_labels') . " SET status='voided', voided_at=NOW() WHERE id=" . $rowId);
+            $db->Execute("UPDATE " . self::table('zenx_labels') . " SET status='voided', tracking_status='cancelled', voided_at=NOW() WHERE id=" . $rowId);
             self::audit($oID, $rowId, 'void', (string)$r->fields['tracking_number']);
             return ['ok' => true, 'message' => 'Label voided: ' . $r->fields['tracking_number']];
         }
@@ -1024,16 +1172,28 @@ class JnsPrintLabelsManager
                 ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
                 (self::demoMode() ? ' (demo, no real booking)' : ''));
             unset($_SESSION['jns_pl_freight_quote_' . $oID]);
+            $freightTracking = $pro !== '' ? $pro : $bol;
+            $emailed = false;
+            if (!empty($_POST['fr_notify_tracking']) && !self::demoMode()) {
+                $emailed = self::sendTrackingEmail($oID, [
+                    'tracking_number' => $freightTracking, 'carrier_code' => 'other',
+                    'service' => $service . ' BOL ' . $bol, 'tracking_url' => '',
+                    'estimated_delivery' => ''], 'shipped');
+                if ($emailed) {
+                    $db->Execute("UPDATE " . self::table('zenx_freight_shipments') .
+                        " SET customer_notified_at=NOW() WHERE id=" . $rowId);
+                }
+            }
             if (!empty($_POST['fr_mark_shipped'])) {
                 $statusId = (int)self::setting('shipped_status_id', '');
                 if ($statusId <= 0) $statusId = self::detectShippedStatusId();
                 $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
                     ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
-                $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY .
-                    " (orders_id,orders_status_id,date_added,customer_notified,comments) VALUES (" .
-                    (int)$oID . "," . $statusId . ",NOW(),0,'" .
-                    zen_db_input('Freight booked: ' . $service . ' BOL ' . $bol .
-                        ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate) . "')");
+                self::recordHistory($oID, $statusId,
+                    'Freight booked: ' . $service . ' BOL ' . $bol .
+                    ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
+                    (self::demoMode() ? ' (DEMO booking)' : ''),
+                    $freightTracking, 4, $emailed ? 1 : 0);
                 self::audit($oID, $rowId, 'freight_mark_shipped', 'status ' . $statusId);
             }
             if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'bol-order-' . $oID . '.pdf');
@@ -1102,7 +1262,741 @@ class JnsPrintLabelsManager
             self::audit($oID, $rowId, 'freight_cancel', (string)$row['bol_number'] . $pickupNote);
             return ['ok' => true, 'message' => 'Freight cancelled: BOL ' . $row['bol_number'] . '.' . $pickupNote];
         }
+        if ($action === 'refresh_tracking' || $action === 'email_tracking') {
+            global $db;
+            $rowId = (int)($_POST['label_row_id'] ?? 0);
+            $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') .
+                " WHERE id=" . $rowId . " AND orders_id=" . (int)$oID . " LIMIT 1");
+            if ($r->EOF) return ['ok' => false, 'message' => 'Shipping Labels: label not found.'];
+            if ($action === 'refresh_tracking') {
+                return self::refreshLabelTracking($r->fields);
+            }
+            if (self::demoMode()) {
+                return ['ok' => false, 'message' => 'DEMO mode: tracking email not sent.'];
+            }
+            $sent = self::sendTrackingEmail($oID, $r->fields, 'shipped');
+            if ($sent) {
+                $db->Execute("UPDATE " . self::table('zenx_labels') .
+                    " SET customer_notified_at=NOW() WHERE id=" . $rowId);
+                self::audit($oID, $rowId, 'tracking_email_shipped', (string)$r->fields['tracking_number']);
+            }
+            return ['ok' => $sent, 'message' => $sent
+                ? 'Tracking email sent to customer: ' . $r->fields['tracking_number']
+                : 'Tracking email not sent (check tracking email setting / customer email address).'];
+        }
+        if ($action === 'import_tracking') {
+            return self::importLabelByTracking($oID, (string)($_POST['import_tracking_number'] ?? ''));
+        }
+        if ($action === 'poll_tracking') {
+            $poll = self::pollTracking(25, (int)$oID, true);
+            return ['ok' => true, 'message' => 'Tracking refresh: checked ' . $poll['checked'] .
+                ', updated ' . $poll['updated'] . ', errors ' . $poll['errors'] . '.'];
+        }
         return null;
+    }
+
+    /* ---------------- ShipStation tracking ----------------
+     * Replaces Ty Package Tracker for ShipStation labels: tracking is
+     * saved on the label row + order-history track_id slot, shown in
+     * My Account and the admin panel, emailed to the customer, and kept
+     * current by poll (cron/admin) and the track_event_v2 webhook.
+     * Old Ty track_id history rows keep displaying (see catalog/admin
+     * observers) after Ty is disabled; nothing is deleted.
+     */
+
+    public static function carrierKey($service, $carrierId = '')
+    {
+        $t = strtolower((string)$service . ' ' . (string)$carrierId);
+        if (strpos($t, 'fedex') !== false) return 'fedex';
+        if (preg_match('/\bups\b/', $t)) return 'ups';
+        if (strpos($t, 'usps') !== false || strpos($t, 'stamps') !== false ||
+            strpos($t, 'postal') !== false) return 'usps';
+        if (strpos($t, 'dhl') !== false) return 'dhl';
+        return 'other';
+    }
+    /** Ty-compatible history slot: 1 FedEx, 2 UPS, 3 USPS, 4 other. */
+    public static function carrierSlot($carrierKey)
+    {
+        return ['fedex' => 1, 'ups' => 2, 'usps' => 3][$carrierKey] ?? 4;
+    }
+    public static function carrierName($carrierKey)
+    {
+        return ['fedex' => 'FedEx', 'ups' => 'UPS', 'usps' => 'USPS',
+                'dhl' => 'DHL', 'other' => 'Carrier'][$carrierKey] ?? 'Carrier';
+    }
+    public static function trackingUrl($carrierKey, $tracking, $apiUrl = '')
+    {
+        if (trim((string)$apiUrl) !== '') return trim((string)$apiUrl);
+        $t = urlencode(trim((string)$tracking));
+        if ($t === '') return '';
+        switch ($carrierKey) {
+            case 'ups': return 'https://www.ups.com/track?tracknum=' . $t;
+            case 'fedex': return 'https://www.fedex.com/fedextrack/?trknbr=' . $t;
+            case 'usps': return 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' . $t;
+            case 'dhl': return 'https://www.dhl.com/us-en/home/tracking.html?tracking-id=' . $t;
+            default: return 'https://www.packagetrackr.com/track/' . $t;
+        }
+    }
+    public static function trackingStatusLabel($status)
+    {
+        return [
+            'label_created' => 'Label created',
+            'in_transit' => 'In transit',
+            'out_for_delivery' => 'Out for delivery',
+            'delivered' => 'Delivered',
+            'exception' => 'Delivery exception',
+            'returned' => 'Returned to sender',
+            'cancelled' => 'Cancelled / voided',
+            'booked' => 'Freight booked',
+            'unknown' => 'Tracking pending',
+        ][$status] ?? ucfirst(str_replace('_', ' ', (string)$status));
+    }
+    /** Normalize ShipStation status_code/detail (long + short codes). */
+    public static function normalizeTrackingStatus($code, $detailCode = '')
+    {
+        $c = strtoupper(trim((string)$code));
+        $d = strtoupper(trim((string)$detailCode));
+        $both = $c . ' ' . $d;
+        if (preg_match('/\bDE\b|DELIVERED|PROOF_OF_DELIVERY|PARCEL_COLLECTED|COLLECTED_FROM_PICKUP/', $both)) {
+            if (strpos($both, 'DELIVERED_IN_PART') !== false) return 'in_transit';
+            return 'delivered';
+        }
+        if (preg_match('/RETURN_TO_SENDER|NOT_DELIVERED|REFUSED|PARCEL_LOST|PARCEL_DISPOSED/', $both)) return 'returned';
+        if (preg_match('/CANCELLED|CANCELED/', $both)) return 'cancelled';
+        if (preg_match('/OUT_FOR_DELIVERY|\bAT\b|ATTEMPTED_DELIVERY|CUSTOMER_CARDED|NO_ACCESS|HELD_BY|ADDRESS_QUERY|PARCEL_DAMAGED|HAZARDOUS|CUSTOMER_MOVED|EXCEPTION|\bEX\b/', $both)) return 'exception';
+        if (preg_match('/IN_TRANSIT|DESPATCHED|COLLECTION_MADE|RECEIVED_BY_CARRIER|HUB_SCAN|RECEIVED_LOCAL|SUB_CONTRACTOR|CUSTOMS|MISSORTED|ROUTING|CARRIER_DELAYS|DELAYED|\bIT\b|\bAC\b/', $both)) return 'in_transit';
+        if (preg_match('/AWAITING|NOT_YET_RECEIVED|ELEC_ADVICE|COLLECTION_REQUESTED|\bNY\b/', $both)) return 'label_created';
+        return 'unknown';
+    }
+    private static function sqlDateOrNull($iso)
+    {
+        $iso = trim((string)$iso);
+        if ($iso === '') return 'NULL';
+        $t = strtotime($iso);
+        return $t ? "'" . date('Y-m-d H:i:s', $t) . "'" : 'NULL';
+    }
+    public static function storeUrl()
+    {
+        $own = trim(self::setting('store_url', ''));
+        if ($own !== '') return rtrim($own, '/') . '/';
+        $base = defined('HTTPS_SERVER') && HTTPS_SERVER !== '' ? HTTPS_SERVER
+            : (defined('HTTP_SERVER') ? HTTP_SERVER : '');
+        $dir = defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/';
+        return rtrim($base, '/') . '/' . trim($dir, '/') . ($dir === '/' ? '' : '/');
+    }
+    /** Insert an order-history row carrying the tracking slot (Ty format). */
+    public static function recordHistory($oID, $statusId, $comment, $tracking = '', $slot = 4, $notified = 0)
+    {
+        global $db;
+        $cols = 'orders_id,orders_status_id,date_added,customer_notified,comments';
+        $vals = (int)$oID . ',' . (int)$statusId . ',NOW(),' . (int)$notified . ",'" .
+            zen_db_input(substr((string)$comment, 0, 1000)) . "'";
+        if ($tracking !== '' && self::historyHasTrackColumns()) {
+            $slot = max(1, min(5, (int)$slot));
+            $cols .= ',track_id' . $slot;
+            $vals .= ",'" . zen_db_input(substr((string)$tracking, 0, 255)) . "'";
+        }
+        $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY . " ($cols) VALUES ($vals)");
+        return (int)$db->Insert_ID();
+    }
+    private static function orderRow($oID)
+    {
+        global $db;
+        $r = $db->Execute("SELECT * FROM " . TABLE_ORDERS . " WHERE orders_id=" . (int)$oID . " LIMIT 1");
+        return $r->EOF ? null : $r->fields;
+    }
+    /**
+     * Customer tracking email. Never sent in demo mode. $kind:
+     * shipped|delivered|exception. Returns true if zen_mail was called.
+     */
+    public static function sendTrackingEmail($oID, array $label, $kind = 'shipped')
+    {
+        if (self::demoMode()) return false;
+        if (self::setting('tracking_enabled', '1') !== '1') return false;
+        $settingKey = ['shipped' => 'tracking_email_shipped',
+                       'delivered' => 'tracking_email_delivered',
+                       'exception' => 'tracking_email_exception'][$kind] ?? 'tracking_email_shipped';
+        if (self::setting($settingKey, $kind === 'exception' ? '0' : '1') !== '1') return false;
+        $order = self::orderRow($oID);
+        if (!$order) return false;
+        $to = trim((string)($order['customers_email_address'] ?? ''));
+        if ($to === '' || !function_exists('zen_mail')) return false;
+        $store = defined('STORE_NAME') ? STORE_NAME : 'Store';
+        $from = defined('EMAIL_FROM') && EMAIL_FROM !== '' ? EMAIL_FROM : $to;
+        $tracking = (string)($label['tracking_number'] ?? '');
+        $carrier = self::carrierName((string)($label['carrier_code'] ?? self::carrierKey($label['service'] ?? '')));
+        $url = self::trackingUrl((string)($label['carrier_code'] ?? ''), $tracking, (string)($label['tracking_url'] ?? ''));
+        $account = self::storeUrl() . 'index.php?main_page=account_history_info&order_id=' . (int)$oID;
+        if ($kind === 'delivered') {
+            $subject = 'Delivered: your ' . $store . ' order #' . (int)$oID;
+            $lead = 'Your order has been delivered.';
+        } elseif ($kind === 'exception') {
+            $subject = 'Delivery update for your ' . $store . ' order #' . (int)$oID;
+            $lead = 'The carrier reported a delivery exception for your order. ' .
+                'Please check tracking for the next step, or contact us and we will help.';
+        } else {
+            $subject = 'Shipped: your ' . $store . ' order #' . (int)$oID . ' is on its way';
+            $lead = 'Your order has shipped via ' . $carrier .
+                (!empty($label['service']) ? ' (' . $label['service'] . ')' : '') . '.';
+        }
+        $text = 'Hello ' . (string)($order['customers_name'] ?? '') . ",\n\n" . $lead . "\n\n";
+        if ($tracking !== '') {
+            $text .= $carrier . ' tracking number: ' . $tracking . "\n";
+            if ($url !== '') $text .= 'Track your package: ' . $url . "\n";
+        }
+        if (!empty($label['estimated_delivery']) && $kind === 'shipped') {
+            $text .= 'Estimated delivery: ' . substr((string)$label['estimated_delivery'], 0, 10) . "\n";
+        }
+        $text .= "\nOrder details: " . $account . "\n\nThank you,\n" . $store . "\n";
+        try {
+            zen_mail((string)($order['customers_name'] ?? ''), $to, $subject, $text, $store, $from, [], 'default');
+            return true;
+        } catch (Throwable $e) {
+            return false;
+        }
+    }
+    private static function detectDeliveredStatusId()
+    {
+        global $db;
+        $configured = (int)self::setting('delivered_status_id', '');
+        if ($configured > 0) return $configured;
+        if (defined('TABLE_ORDERS_STATUS')) {
+            $r = $db->Execute("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS .
+                " WHERE LOWER(orders_status_name) LIKE '%delivered%' ORDER BY orders_status_id LIMIT 1");
+            if (!$r->EOF) return (int)$r->fields['orders_status_id'];
+        }
+        return 3;
+    }
+    /** All non-voided labels (+freight) for the order delivered? */
+    private static function allDelivered($oID)
+    {
+        global $db;
+        $r = $db->Execute("SELECT COUNT(*) AS c FROM " . self::table('zenx_labels') .
+            " WHERE orders_id=" . (int)$oID . " AND status<>'voided'" .
+            " AND COALESCE(tracking_status,'')<>'delivered'");
+        if ((int)$r->fields['c'] > 0) return false;
+        $r = $db->Execute("SELECT COUNT(*) AS c FROM " . self::table('zenx_freight_shipments') .
+            " WHERE orders_id=" . (int)$oID . " AND status<>'cancelled'" .
+            " AND COALESCE(tracking_status,'')<>'delivered'");
+        return (int)$r->fields['c'] === 0;
+    }
+    /**
+     * Apply a normalized tracking update to a label row: save status,
+     * history on meaningful transitions, delivered order status + email.
+     * Returns the new normalized status.
+     */
+    public static function applyTrackingUpdate(array $row, array $t)
+    {
+        global $db;
+        $oID = (int)$row['orders_id'];
+        $old = (string)($row['tracking_status'] ?? 'label_created');
+        $new = (string)$t['status'];
+        $detail = substr((string)($t['detail'] ?? ''), 0, 255);
+        $db->Execute("UPDATE " . self::table('zenx_labels') . " SET tracking_status='" .
+            zen_db_input($new) . "', tracking_detail='" . zen_db_input($detail) .
+            "', tracking_url='" . zen_db_input(substr((string)($t['url'] ?? $row['tracking_url'] ?? ''), 0, 512)) .
+            "', estimated_delivery=" . self::sqlDateOrNull($t['estimated_delivery'] ?? ($row['estimated_delivery'] ?? '')) .
+            ", actual_delivery=" . self::sqlDateOrNull($t['actual_delivery'] ?? ($row['actual_delivery'] ?? '')) .
+            ", last_event='" . zen_db_input(substr((string)($t['last_event'] ?? ''), 0, 512)) .
+            "', last_event_at=" . self::sqlDateOrNull($t['last_event_at'] ?? '') .
+            ", tracking_checked_at=NOW() WHERE id=" . (int)$row['id']);
+        $row = array_merge($row, ['tracking_status' => $new, 'tracking_detail' => $detail,
+            'tracking_url' => (string)($t['url'] ?? $row['tracking_url'] ?? ''),
+            'estimated_delivery' => $t['estimated_delivery'] ?? ($row['estimated_delivery'] ?? '')]);
+        if ($new === $old) return $new;
+        self::audit($oID, (int)$row['id'], 'tracking_' . $new,
+            (string)$row['tracking_number'] . ' ' . $old . ' -> ' . $new .
+            ($detail !== '' ? ' (' . $detail . ')' : ''));
+        $order = self::orderRow($oID);
+        if (!$order) return $new;
+        $slot = self::carrierSlot((string)($row['carrier_code'] ?? 'other'));
+        $carrier = self::carrierName((string)($row['carrier_code'] ?? 'other'));
+        if ($new === 'delivered') {
+            $all = self::allDelivered($oID);
+            $deliveredId = self::detectDeliveredStatusId();
+            $emailed = false;
+            if ($all && empty($row['delivered_notified_at'])) {
+                $emailed = self::sendTrackingEmail($oID, $row, 'delivered');
+                if ($emailed) {
+                    $db->Execute("UPDATE " . self::table('zenx_labels') .
+                        " SET delivered_notified_at=NOW() WHERE id=" . (int)$row['id']);
+                }
+            }
+            if ($all && (int)$order['orders_status'] !== $deliveredId &&
+                !in_array((int)$order['orders_status'], [5, 8, 9], true)) {
+                $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $deliveredId .
+                    ", last_modified=NOW() WHERE orders_id=" . $oID);
+                self::recordHistory($oID, $deliveredId,
+                    'Delivered: ' . $carrier . ' tracking ' . $row['tracking_number'] .
+                    ($detail !== '' ? ' - ' . $detail : ''),
+                    (string)$row['tracking_number'], $slot, $emailed ? 1 : 0);
+            } else {
+                self::recordHistory($oID, (int)$order['orders_status'],
+                    ($all ? 'Delivered: ' : 'Package delivered (other packages still in transit): ') .
+                    $carrier . ' tracking ' . $row['tracking_number'],
+                    (string)$row['tracking_number'], $slot, $emailed ? 1 : 0);
+            }
+        } elseif ($new === 'exception' || $new === 'returned') {
+            $emailed = self::sendTrackingEmail($oID, $row, 'exception');
+            self::recordHistory($oID, (int)$order['orders_status'],
+                self::trackingStatusLabel($new) . ': ' . $carrier . ' tracking ' .
+                $row['tracking_number'] . ($detail !== '' ? ' - ' . $detail : ''),
+                (string)$row['tracking_number'], $slot, $emailed ? 1 : 0);
+        } elseif ($new === 'out_for_delivery' && $old !== 'label_created') {
+            self::recordHistory($oID, (int)$order['orders_status'],
+                'Out for delivery: ' . $carrier . ' tracking ' . $row['tracking_number'],
+                (string)$row['tracking_number'], $slot, 0);
+        }
+        return $new;
+    }
+    /**
+     * Refresh one label from ShipStation GET /v2/labels/{id}/track.
+     * Demo mode advances a mock status instead (no API, no email).
+     */
+    public static function refreshLabelTracking(array $row)
+    {
+        global $db;
+        if ((string)$row['status'] === 'voided') {
+            return ['ok' => false, 'message' => 'Label is voided; tracking not refreshed.'];
+        }
+        if (self::demoMode() || strpos((string)$row['label_id'], 'demo-') === 0) {
+            $flow = ['label_created' => 'in_transit', 'in_transit' => 'out_for_delivery',
+                     'out_for_delivery' => 'delivered', 'unknown' => 'in_transit'];
+            $cur = (string)($row['tracking_status'] ?? 'label_created');
+            if ($cur === 'delivered') {
+                $db->Execute("UPDATE " . self::table('zenx_labels') .
+                    " SET tracking_checked_at=NOW() WHERE id=" . (int)$row['id']);
+                return ['ok' => true, 'message' => 'DEMO tracking: already Delivered (' .
+                    $row['tracking_number'] . ').', 'status' => 'delivered'];
+            }
+            $next = $flow[$cur] ?? 'in_transit';
+            $new = self::applyTrackingUpdate($row, [
+                'status' => $next,
+                'detail' => 'DEMO ' . self::trackingStatusLabel($next),
+                'url' => self::trackingUrl((string)($row['carrier_code'] ?? 'other'), (string)$row['tracking_number']),
+                'estimated_delivery' => date('Y-m-d H:i:s', time() + 2 * 86400),
+                'actual_delivery' => $next === 'delivered' ? date('Y-m-d H:i:s') : '',
+                'last_event' => 'DEMO event: ' . self::trackingStatusLabel($next),
+                'last_event_at' => date('Y-m-d H:i:s'),
+            ]);
+            return ['ok' => true, 'message' => 'DEMO tracking refreshed: ' .
+                self::trackingStatusLabel($new) . ' (' . $row['tracking_number'] .
+                '). No API call, no email sent.', 'status' => $new];
+        }
+        if (trim((string)$row['label_id']) === '') {
+            return ['ok' => false, 'message' => 'No ShipStation label ID saved for this row; cannot refresh tracking.'];
+        }
+        $res = self::api('GET', '/v2/labels/' . urlencode((string)$row['label_id']) . '/track');
+        if (!$res['ok']) {
+            $db->Execute("UPDATE " . self::table('zenx_labels') .
+                " SET tracking_checked_at=NOW() WHERE id=" . (int)$row['id']);
+            self::audit((int)$row['orders_id'], (int)$row['id'], 'tracking_refresh_failed', $res['error']);
+            return ['ok' => false, 'message' => 'Tracking refresh failed: ' . $res['error']];
+        }
+        $d = is_array($res['data']) ? $res['data'] : [];
+        $events = is_array($d['events'] ?? null) ? $d['events'] : [];
+        $last = $events ? $events[count($events) - 1] : [];
+        // Events may be newest-first; pick the latest by occurred_at.
+        foreach ($events as $ev) {
+            if (strtotime((string)($ev['occurred_at'] ?? '')) >
+                strtotime((string)($last['occurred_at'] ?? ''))) $last = $ev;
+        }
+        $status = self::normalizeTrackingStatus($d['status_code'] ?? '', $d['status_detail_code'] ?? '');
+        $detail = trim((string)($d['status_detail_description'] ?? $d['status_description'] ?? ''));
+        if (!empty($d['exception_description'])) $detail = trim($detail . ' ' . $d['exception_description']);
+        $new = self::applyTrackingUpdate($row, [
+            'status' => $status,
+            'detail' => $detail,
+            'url' => (string)($d['tracking_url'] ?? ''),
+            'estimated_delivery' => (string)($d['estimated_delivery_date'] ?? ''),
+            'actual_delivery' => (string)($d['actual_delivery_date'] ?? ''),
+            'last_event' => trim((string)($last['description'] ?? '') .
+                (!empty($last['city_locality']) ? ' - ' . $last['city_locality'] .
+                 (!empty($last['state_province']) ? ', ' . $last['state_province'] : '') : '')),
+            'last_event_at' => (string)($last['occurred_at'] ?? ''),
+        ]);
+        return ['ok' => true, 'message' => 'Tracking refreshed: ' .
+            self::trackingStatusLabel($new) . ' (' . $row['tracking_number'] . ')' .
+            ($detail !== '' ? ' - ' . $detail : '') . '.', 'status' => $new];
+    }
+    /** Refresh stale open labels (+freight). Used by cron/poll/webhook. */
+    public static function pollTracking($limit = 25, $forceOrderId = 0, $ignoreStale = false)
+    {
+        global $db;
+        if (!self::schemaExists()) return ['checked' => 0, 'updated' => 0, 'errors' => 0];
+        if (self::setting('tracking_enabled', '1') !== '1') {
+            return ['checked' => 0, 'updated' => 0, 'errors' => 0, 'disabled' => true];
+        }
+        $minutes = max(15, (int)self::setting('tracking_poll_minutes', '180'));
+        $where = "status<>'voided' AND COALESCE(tracking_status,'') NOT IN ('delivered','cancelled','returned')" .
+            " AND label_id<>''" . (self::demoMode() ? "" : " AND label_id NOT LIKE 'demo-%'");
+        if ($forceOrderId > 0) {
+            $where .= " AND orders_id=" . (int)$forceOrderId;
+            if (!$ignoreStale) {
+                $where .= " AND (tracking_checked_at IS NULL OR tracking_checked_at < NOW() - INTERVAL " .
+                    $minutes . " MINUTE)";
+            }
+        } else {
+            $where .= " AND (tracking_checked_at IS NULL OR tracking_checked_at < NOW() - INTERVAL " .
+                $minutes . " MINUTE)";
+        }
+        $rows = [];
+        $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE $where" .
+            " ORDER BY COALESCE(tracking_checked_at, created_at) ASC LIMIT " . max(1, (int)$limit));
+        while (!$r->EOF) { $rows[] = $r->fields; $r->MoveNext(); }
+        $checked = 0; $updated = 0; $errors = 0;
+        foreach ($rows as $row) {
+            $before = (string)($row['tracking_status'] ?? '');
+            $res = self::refreshLabelTracking($row);
+            $checked++;
+            if (!$res['ok']) $errors++;
+            elseif (($res['status'] ?? $before) !== $before) $updated++;
+        }
+        // Freight: refresh open bookings on the same cadence.
+        $frWhere = "status<>'cancelled' AND COALESCE(tracking_status,'')<>'delivered'" .
+            " AND freight_shipment_id<>'' AND freight_shipment_id NOT LIKE 'demo-%'";
+        if ($forceOrderId > 0) {
+            $frWhere .= " AND orders_id=" . (int)$forceOrderId;
+            if (!$ignoreStale) $frWhere .= " AND (tracking_checked_at IS NULL OR tracking_checked_at < NOW() - INTERVAL " . $minutes . " MINUTE)";
+        } else $frWhere .= " AND (tracking_checked_at IS NULL OR tracking_checked_at < NOW() - INTERVAL " . $minutes . " MINUTE)";
+        $frRows = [];
+        $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+            " WHERE $frWhere ORDER BY COALESCE(tracking_checked_at, created_at) ASC LIMIT 10");
+        while (!$fr->EOF) { $frRows[] = $fr->fields; $fr->MoveNext(); }
+        foreach ($frRows as $row) {
+            $checked++;
+            if (!self::refreshFreightTracking($row)) $errors++;
+        }
+        return ['checked' => $checked, 'updated' => $updated, 'errors' => $errors];
+    }
+    /** Freight status refresh; delivered -> order Delivered + email. */
+    public static function refreshFreightTracking(array $row)
+    {
+        global $db;
+        if (self::demoMode() || strpos((string)$row['freight_shipment_id'], 'demo-') === 0) return true;
+        $res = self::api('GET', '/v2/freight/shipments/' . urlencode((string)$row['freight_shipment_id']));
+        if (!$res['ok']) {
+            $db->Execute("UPDATE " . self::table('zenx_freight_shipments') .
+                " SET tracking_checked_at=NOW() WHERE id=" . (int)$row['id']);
+            return false;
+        }
+        $d = is_array($res['data']) ? $res['data'] : [];
+        $raw = strtolower((string)($d['status'] ?? $row['status']));
+        $tracking = 'in_transit';
+        if (strpos($raw, 'deliver') !== false) $tracking = 'delivered';
+        elseif (strpos($raw, 'cancel') !== false) $tracking = 'cancelled';
+        elseif (strpos($raw, 'book') !== false || strpos($raw, 'pickup') !== false) $tracking = 'booked';
+        $old = (string)($row['tracking_status'] ?? 'booked');
+        $db->Execute("UPDATE " . self::table('zenx_freight_shipments') . " SET status='" .
+            zen_db_input((string)($d['status'] ?? $row['status'])) . "', tracking_status='" .
+            zen_db_input($tracking) . "', pro_number='" .
+            zen_db_input((string)($d['pro_number'] ?? $row['pro_number'])) .
+            "', tracking_checked_at=NOW()" .
+            ($tracking === 'delivered' ? ", actual_delivery=NOW()" : '') .
+            " WHERE id=" . (int)$row['id']);
+        if ($tracking === 'delivered' && $old !== 'delivered') {
+            $oID = (int)$row['orders_id'];
+            self::audit($oID, (int)$row['id'], 'freight_delivered',
+                'BOL ' . $row['bol_number'] . ' PRO ' . ($d['pro_number'] ?? $row['pro_number']));
+            $order = self::orderRow($oID);
+            if ($order && self::allDelivered($oID)) {
+                $deliveredId = self::detectDeliveredStatusId();
+                $labelLike = ['tracking_number' => (string)(($d['pro_number'] ?? '') ?: $row['pro_number'] ?: $row['bol_number']),
+                    'carrier_code' => 'other', 'service' => (string)$row['service'], 'tracking_url' => ''];
+                $emailed = empty($row['delivered_notified_at'])
+                    ? self::sendTrackingEmail($oID, $labelLike, 'delivered') : false;
+                if ($emailed) {
+                    $db->Execute("UPDATE " . self::table('zenx_freight_shipments') .
+                        " SET delivered_notified_at=NOW() WHERE id=" . (int)$row['id']);
+                }
+                if ((int)$order['orders_status'] !== $deliveredId &&
+                    !in_array((int)$order['orders_status'], [5, 8, 9], true)) {
+                    $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $deliveredId .
+                        ", last_modified=NOW() WHERE orders_id=" . $oID);
+                }
+                self::recordHistory($oID, $deliveredId,
+                    'Freight delivered: ' . $row['service'] . ' BOL ' . $row['bol_number'] .
+                    ' PRO ' . (($d['pro_number'] ?? '') ?: $row['pro_number']),
+                    (string)$labelLike['tracking_number'], 4, $emailed ? 1 : 0);
+            }
+        }
+        return true;
+    }
+    /**
+     * Import a ShipStation label bought outside the panel (e.g. on the
+     * ShipStation website) by tracking number, then refresh tracking.
+     */
+    public static function importLabelByTracking($oID, $tracking)
+    {
+        global $db;
+        $tracking = trim((string)$tracking);
+        if ($tracking === '') return ['ok' => false, 'message' => 'Enter a tracking number to import.'];
+        $existing = $db->Execute("SELECT * FROM " . self::table('zenx_labels') .
+            " WHERE tracking_number='" . zen_db_input($tracking) . "' LIMIT 1");
+        if (!$existing->EOF) {
+            $res = self::refreshLabelTracking($existing->fields);
+            return ['ok' => $res['ok'], 'message' => 'Already imported. ' . $res['message']];
+        }
+        if (self::demoMode()) {
+            return ['ok' => false, 'message' => 'DEMO mode: import is disabled (no API call).'];
+        }
+        $res = self::api('GET', '/v2/labels?tracking_number=' . urlencode($tracking) . '&page_size=5');
+        if (!$res['ok']) return ['ok' => false, 'message' => 'Import failed: ' . $res['error']];
+        $labels = $res['data']['labels'] ?? [];
+        if (!$labels) {
+            return ['ok' => false, 'message' => 'ShipStation has no label with tracking ' . $tracking .
+                ' on this API account. It may have been bought under a different account/carrier.'];
+        }
+        $lab = $labels[0];
+        $service = (string)($lab['service_code'] ?? 'ShipStation label');
+        $carrierKey = self::carrierKey($service . ' ' . (string)($lab['carrier_code'] ?? ''));
+        $idem = 'import-' . substr(md5($tracking), 0, 24);
+        $db->Execute("INSERT INTO " . self::table('zenx_labels') .
+            " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status," .
+            "tracking_status,tracking_url,idempotency_key,admin_id,created_at) VALUES (" .
+            (int)$oID . ",'" . zen_db_input((string)($lab['label_id'] ?? '')) . "','" .
+            zen_db_input((string)($lab['shipment_id'] ?? '')) . "','" .
+            zen_db_input((string)($lab['carrier_id'] ?? '')) . "','" . zen_db_input($carrierKey) . "','" .
+            zen_db_input($service) . "','" . zen_db_input($tracking) . "'," .
+            number_format((float)($lab['shipment_cost']['amount'] ?? 0), 2, '.', '') .
+            ",'USD','" . (!empty($lab['voided']) ? 'voided' : 'purchased') . "','label_created','" .
+            zen_db_input(self::trackingUrl($carrierKey, $tracking)) . "','" .
+            zen_db_input($idem) . "'," . (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+        $rowId = (int)$db->Insert_ID();
+        self::audit($oID, $rowId, 'tracking_import', $tracking . ' label ' . ($lab['label_id'] ?? ''));
+        // Backfill the Ty slot on the shipped history row if it is empty,
+        // so My Account/admin history show the link (comment already had it).
+        if (self::historyHasTrackColumns()) {
+            $slot = self::carrierSlot($carrierKey);
+            $db->Execute("UPDATE " . TABLE_ORDERS_STATUS_HISTORY . " SET track_id" . $slot . "='" .
+                zen_db_input($tracking) . "' WHERE orders_id=" . (int)$oID .
+                " AND comments LIKE '%" . zen_db_input($tracking) . "%'" .
+                " AND COALESCE(track_id" . $slot . ",'')=''");
+        }
+        $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE id=" . $rowId . " LIMIT 1");
+        $refresh = self::refreshLabelTracking($r->fields);
+        return ['ok' => true, 'message' => 'Imported ShipStation label ' . $tracking . '. ' . $refresh['message']];
+    }
+    /** Shared secret for cron poll + webhook URL token. */
+    public static function trackingToken()
+    {
+        $token = trim(self::setting('tracking_token', ''));
+        if ($token === '') {
+            $token = bin2hex(random_bytes(24));
+            self::setSetting('tracking_token', $token);
+        }
+        return $token;
+    }
+    public static function trackingEndpointUrl()
+    {
+        return self::storeUrl() . 'index.php?main_page=jns_shipping_tracking&token=' .
+            self::trackingToken();
+    }
+    /** Register track_event_v2 (+freight) webhooks with ShipStation. */
+    public static function registerWebhooks()
+    {
+        if (self::demoMode()) return ['ok' => false, 'message' => 'DEMO mode: webhooks not registered.'];
+        $url = self::trackingEndpointUrl();
+        $list = self::api('GET', '/v2/environment/webhooks');
+        $existing = [];
+        if ($list['ok']) {
+            foreach (($list['data']['webhooks'] ?? []) as $wh) {
+                $existing[(string)($wh['event'] ?? '') . '|' . (string)($wh['url'] ?? '')] =
+                    (string)($wh['webhook_id'] ?? '');
+            }
+        }
+        $done = [];
+        foreach (['track_event_v2', 'freight_track_event_v2'] as $event) {
+            if (!empty($existing[$event . '|' . $url])) {
+                $done[] = $event . ' already registered (' . $existing[$event . '|' . $url] . ')';
+                continue;
+            }
+            $res = self::api('POST', '/v2/environment/webhooks', ['url' => $url, 'event' => $event]);
+            if ($res['ok']) {
+                $id = (string)($res['data']['webhook_id'] ?? '');
+                self::setSetting('webhook_' . $event, $id);
+                $done[] = $event . ' registered' . ($id !== '' ? ' (' . $id . ')' : '');
+            } else {
+                $done[] = $event . ' FAILED: ' . $res['error'];
+            }
+        }
+        self::audit(0, 0, 'webhook_register', implode('; ', $done));
+        $ok = strpos(implode(' ', $done), 'FAILED') === false;
+        return ['ok' => $ok, 'message' => 'ShipStation webhooks: ' . implode('; ', $done) .
+            '. Polling remains as backup if a webhook is missed/blocked.'];
+    }
+    /**
+     * Handle a webhook payload: find label/freight by ids in the payload
+     * and refresh from the API (payload itself is never trusted for status).
+     */
+    public static function handleWebhookPayload(array $payload)
+    {
+        global $db;
+        if (!self::schemaExists()) return ['ok' => false, 'message' => 'not installed'];
+        $flat = [];
+        $walk = static function ($v) use (&$walk, &$flat) {
+            if (is_array($v)) { foreach ($v as $x) $walk($x); }
+            elseif (is_scalar($v)) $flat[] = (string)$v;
+        };
+        $walk($payload);
+        $checked = 0;
+        foreach (array_unique($flat) as $value) {
+            if ($value === '' || strlen($value) > 128) continue;
+            $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') .
+                " WHERE label_id='" . zen_db_input($value) . "' OR tracking_number='" .
+                zen_db_input($value) . "' OR shipment_id='" . zen_db_input($value) . "' LIMIT 1");
+            if (!$r->EOF) { self::refreshLabelTracking($r->fields); $checked++; continue; }
+            $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE freight_shipment_id='" . zen_db_input($value) . "' OR shipment_id='" .
+                zen_db_input($value) . "' OR pro_number='" . zen_db_input($value) . "' LIMIT 1");
+            if (!$fr->EOF) { self::refreshFreightTracking($fr->fields); $checked++; }
+        }
+        if ($checked === 0) {
+            // Unknown resource: fall back to a small stale poll.
+            $poll = self::pollTracking(5);
+            $checked = (int)$poll['checked'];
+        }
+        self::audit(0, 0, 'webhook', 'resource_type=' .
+            (string)($payload['resource_type'] ?? '') . ' refreshed=' . $checked);
+        return ['ok' => true, 'message' => 'refreshed ' . $checked];
+    }
+    /** Verify ShipStation RSA-SHA256 webhook signature via JWKS. */
+    public static function verifyWebhookSignature($rawBody, $timestamp, $signature, $keyId)
+    {
+        if ($timestamp === '' || $signature === '' || $keyId === '') return false;
+        if (abs(time() - (int)$timestamp) > 600 && abs(time() - (int)strtotime((string)$timestamp)) > 600) {
+            return false;
+        }
+        $jwks = null;
+        $cached = self::setting('webhook_jwks', '');
+        $cachedAt = (int)self::setting('webhook_jwks_at', '0');
+        if ($cached !== '' && time() - $cachedAt < 86400) $jwks = json_decode($cached, true);
+        if (!is_array($jwks) || empty($jwks['keys'])) {
+            foreach (['https://api.shipstation.com/jwks', 'https://api.shipengine.com/jwks'] as $url) {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15]);
+                $body = curl_exec($ch);
+                curl_close($ch);
+                $decoded = is_string($body) ? json_decode($body, true) : null;
+                if (is_array($decoded) && !empty($decoded['keys'])) {
+                    $jwks = $decoded;
+                    self::setSetting('webhook_jwks', (string)$body);
+                    self::setSetting('webhook_jwks_at', (string)time());
+                    break;
+                }
+            }
+        }
+        if (!is_array($jwks) || empty($jwks['keys'])) return false;
+        foreach ($jwks['keys'] as $key) {
+            if ((string)($key['kid'] ?? '') !== (string)$keyId) continue;
+            if (empty($key['n']) || empty($key['e'])) return false;
+            $pem = self::jwkToPem((string)$key['n'], (string)$key['e']);
+            if ($pem === '') return false;
+            $sig = base64_decode(strtr((string)$signature, '-_', '+/'), true);
+            if ($sig === false) return false;
+            $ok = openssl_verify($timestamp . '.' . $rawBody, $sig, $pem, OPENSSL_ALGO_SHA256);
+            return $ok === 1;
+        }
+        return false;
+    }
+    private static function jwkToPem($nB64, $eB64)
+    {
+        $n = base64_decode(strtr($nB64, '-_', '+/'), true);
+        $e = base64_decode(strtr($eB64, '-_', '+/'), true);
+        if ($n === false || $e === false) return '';
+        $derInt = static function ($bytes) {
+            if (ord($bytes[0]) & 0x80) $bytes = "\x00" . $bytes;
+            return "\x02" . self::derLen(strlen($bytes)) . $bytes;
+        };
+        $rsa = "\x30" . self::derLen(strlen($derInt($n) . $derInt($e))) . $derInt($n) . $derInt($e);
+        $alg = hex2bin('300d06092a864886f70d0101010500');
+        $bit = "\x03" . self::derLen(strlen($rsa) + 1) . "\x00" . $rsa;
+        $spki = "\x30" . self::derLen(strlen($alg . $bit)) . $alg . $bit;
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($spki), 64, "\n") .
+            "-----END PUBLIC KEY-----\n";
+    }
+    private static function derLen($len)
+    {
+        if ($len < 128) return chr($len);
+        $bytes = '';
+        while ($len > 0) { $bytes = chr($len & 0xff) . $bytes; $len >>= 8; }
+        return chr(0x80 | strlen($bytes)) . $bytes;
+    }
+    /**
+     * Tracking rows for My Account / admin history display. Merges
+     * zenx_labels (ShipStation) with legacy Ty track_id history values,
+     * de-duplicated by tracking number. Old Ty rows are preserved.
+     */
+    public static function trackingForOrder($oID)
+    {
+        global $db;
+        $out = [];
+        $seen = [];
+        if (self::schemaExists()) {
+            $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') .
+                " WHERE orders_id=" . (int)$oID . " AND status<>'voided' ORDER BY id");
+            while (!$r->EOF) {
+                $row = $r->fields;
+                $key = (string)($row['carrier_code'] ?? self::carrierKey($row['service'] ?? ''));
+                $out[] = [
+                    'carrier' => self::carrierName($key),
+                    'service' => (string)$row['service'],
+                    'tracking' => (string)$row['tracking_number'],
+                    'url' => self::trackingUrl($key, (string)$row['tracking_number'], (string)($row['tracking_url'] ?? '')),
+                    'status' => self::trackingStatusLabel((string)($row['tracking_status'] ?? 'label_created')),
+                    'detail' => (string)($row['tracking_detail'] ?? ''),
+                    'estimated_delivery' => (string)($row['estimated_delivery'] ?? ''),
+                    'source' => 'shipstation',
+                ];
+                $seen[(string)$row['tracking_number']] = true;
+                $r->MoveNext();
+            }
+            $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE orders_id=" . (int)$oID . " AND status<>'cancelled' ORDER BY id");
+            while (!$fr->EOF) {
+                $row = $fr->fields;
+                $num = (string)(($row['pro_number'] ?? '') ?: ($row['bol_number'] ?? ''));
+                if ($num !== '' && empty($seen[$num])) {
+                    $out[] = [
+                        'carrier' => (string)$row['carrier_name'],
+                        'service' => (string)$row['service'],
+                        'tracking' => $num,
+                        'url' => '',
+                        'status' => self::trackingStatusLabel((string)($row['tracking_status'] ?? 'booked')),
+                        'detail' => 'BOL ' . (string)$row['bol_number'],
+                        'estimated_delivery' => (string)($row['estimated_delivery'] ?? ''),
+                        'source' => 'freight',
+                    ];
+                    $seen[$num] = true;
+                }
+                $fr->MoveNext();
+            }
+        }
+        if (self::historyHasTrackColumns()) {
+            $r = $db->Execute("SELECT track_id1,track_id2,track_id3,track_id4,track_id5 FROM " .
+                TABLE_ORDERS_STATUS_HISTORY . " WHERE orders_id=" . (int)$oID .
+                " ORDER BY orders_status_history_id");
+            $slotCarrier = [1 => 'fedex', 2 => 'ups', 3 => 'usps', 4 => 'other', 5 => 'other'];
+            while (!$r->EOF) {
+                for ($i = 1; $i <= 5; $i++) {
+                    $num = trim((string)($r->fields['track_id' . $i] ?? ''));
+                    if ($num === '' || !empty($seen[$num])) continue;
+                    $name = defined('CARRIER_NAME_' . $i) && trim((string)constant('CARRIER_NAME_' . $i)) !== ''
+                        ? (string)constant('CARRIER_NAME_' . $i)
+                        : self::carrierName($slotCarrier[$i]);
+                    $link = defined('CARRIER_LINK_' . $i) && trim((string)constant('CARRIER_LINK_' . $i)) !== ''
+                        ? (string)constant('CARRIER_LINK_' . $i) . urlencode($num)
+                        : self::trackingUrl($slotCarrier[$i], $num);
+                    $out[] = [
+                        'carrier' => $name, 'service' => '', 'tracking' => $num, 'url' => $link,
+                        'status' => '', 'detail' => '', 'estimated_delivery' => '', 'source' => 'legacy',
+                    ];
+                    $seen[$num] = true;
+                }
+                $r->MoveNext();
+            }
+        }
+        return $out;
     }
 
     private static function detectShippedStatusId()
@@ -1178,6 +2072,11 @@ class JnsPrintLabelsManager
                          (float)($qp[0]['dimensions']['height'] ?? $formDims[2])];
         }
 
+        // Keep this order's tracking fresh when admin opens it (stale only).
+        if (self::setting('tracking_enabled', '1') === '1' &&
+            self::setting('tracking_auto_refresh', '1') === '1') {
+            try { self::pollTracking(5, (int)$oID); } catch (Throwable $e) { /* panel must render */ }
+        }
         $labels = [];
         $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE orders_id=" . (int)$oID . " ORDER BY id DESC");
         while (!$r->EOF) { $labels[] = $r->fields; $r->MoveNext(); }
@@ -1231,6 +2130,26 @@ class JnsPrintLabelsManager
                 ($okFlash ? '#e9f9ef' : '#fdecea') . ';border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600">' .
                 self::e($flash['message'] ?? '') . '</p>';
         }
+        $statusName = self::orderStatusName((int)($o['orders_status'] ?? 0));
+        $isShipped = self::isShippedOrder($o);
+        $creatorOverride = self::creatorOverride($oID);
+        $hideCreator = $isShipped && !$creatorOverride;
+        if ($isShipped) {
+            $h .= '<p style="border:2px solid #1769c2;background:#eaf3fd;border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600">' .
+                'Already shipped — order status: <strong>' . self::e($statusName !== '' ? $statusName : 'Shipped') . '</strong>. ' .
+                ($hideCreator
+                    ? 'Label creator is hidden; tracking, reprint and void are below.'
+                    : 'Label creator shown by Superuser override — creating another label will charge again.') . '</p>';
+            if (self::adminProfile() === 1) {
+                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="margin:0 0 10px">' .
+                    '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                    '<input type="hidden" name="jns_pl_action" value="' . ($hideCreator ? 'show_creator' : 'hide_creator') . '">' .
+                    '<button type="submit" class="btn btn-default">' .
+                    ($hideCreator ? 'Create another label (Superuser override)' : 'Hide label creator again') .
+                    '</button></form>';
+            }
+        }
+        if (!$hideCreator) {
         // ShipStation Balance + Add Funds
         $balInfo = self::balanceInfo();
         $threshold = (float)self::setting('low_balance_threshold', '25');
@@ -1277,6 +2196,7 @@ class JnsPrintLabelsManager
             $h .= '<script>(function(){var a=document.getElementById("jns-pl-funds-amount"),c=document.getElementById("jns-pl-funds-confirm"),h=document.getElementById("jns-pl-funds-confirm-amount"),b=document.getElementById("jns-pl-addfunds-btn");function sync(){var v=parseFloat(a.value||"0");h.value=isNaN(v)?"":v.toFixed(2);b.disabled=!(c.checked&&v>=10&&v<=500);b.textContent="Add Funds"+(v>0?" — $"+v.toFixed(2):"");}a.addEventListener("input",sync);c.addEventListener("change",sync);sync();})();</script>';
         }
         $h .= '</div>';
+        } // end balance/add-funds (hidden on shipped orders)
         $h .= '<p>Ship to: <strong>' . self::e($o['delivery_name']) . '</strong>, ' .
             self::e($o['delivery_street_address'] . ', ' . $o['delivery_city'] . ', ' . $o['delivery_state'] . ' ' . $o['delivery_postcode']) .
             ($data['ship_method'] ? '<br>Customer chose: ' . self::e(strip_tags($data['ship_method'])) : '') . '</p>';
@@ -1284,6 +2204,7 @@ class JnsPrintLabelsManager
         if (self::isPoBox($o)) {
             $h .= '<p class="jns-pl-lowwarn">PO Box address — UPS does not deliver to PO Boxes, so UPS rates are hidden. Use FedEx or USPS.</p>';
         }
+        if (!$hideCreator) {
         // Quote form
         $h .= '<p class="jns-pl-step">Step 1 — Package &amp; Get Rates</p>';
         if (!empty($data['pkg_label'])) {
@@ -1366,6 +2287,7 @@ class JnsPrintLabelsManager
             $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_amount" id="jns-pl-amount" value="' . $selAmt . '" readonly style="width:90px"></label>';
             $h .= '<label><input type="checkbox" name="confirm_cost" id="jns-pl-confirm" value="1"> Yes, buy this label</label>';
             $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark order shipped</label>';
+            $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking to customer</label>';
             $selRate = $rates[$selIdx];
             $selLow = !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
                 $selRate['_balance'] !== null && (float)$selRate['_balance'] < (float)$selAmt;
@@ -1383,8 +2305,11 @@ class JnsPrintLabelsManager
             $h .= '</form>';
         }
 
+        } // end parcel label creator (hidden on shipped orders)
+
         // ---- Freight (LTL) booking ----
-        if (self::setting('freight_enabled', '1') === '1') {
+        if (self::setting('freight_enabled', '1') === '1' || $hideCreator) {
+            if (!$hideCreator) {
             $frQuote = $_SESSION['jns_pl_freight_quote_' . $oID] ?? null;
             $frForm = $frQuote['freight']['form'] ?? null;
             $frDefaults = $data['freight'];
@@ -1468,12 +2393,14 @@ class JnsPrintLabelsManager
                 $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_freight_amount" id="jns-pl-fr-amount" value="' . $selAmt . '" readonly style="width:100px"></label>';
                 $h .= '<label><input type="checkbox" name="confirm_freight_cost" id="jns-pl-fr-confirm" value="1"> Yes, book this freight</label>';
                 $h .= '<label><input type="checkbox" name="fr_mark_shipped" value="1" checked> Mark order shipped</label>';
+                $h .= '<label><input type="checkbox" name="fr_notify_tracking" value="1" checked> Email tracking to customer</label>';
                 $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-fr-book-btn" disabled>Book Freight — $' . $selAmt . '</button>';
                 $h .= '</div>';
                 $h .= '<p style="margin:8px 0 0;color:#43586b">Booking dispatches the carrier and charges the freight account. BOL opens in a new tab. Print BOL + pallet labels for the driver.</p>';
                 $h .= '<script>(function(){var amt=document.getElementById("jns-pl-fr-amount"),btn=document.getElementById("jns-pl-fr-book-btn"),chk=document.getElementById("jns-pl-fr-confirm");function sync(){var r=document.querySelector("#zenx-print-labels input[name=offer_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Book Freight \u2014 $"+Number(r.dataset.amount).toFixed(2);}btn.disabled=!chk.checked;}document.querySelectorAll("#zenx-print-labels input[name=offer_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
                 $h .= '</form>';
             }
+            } // end freight creator (hidden on shipped orders)
             $freightRows = [];
             $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
                 " WHERE orders_id=" . (int)$oID . " ORDER BY id DESC");
@@ -1508,19 +2435,55 @@ class JnsPrintLabelsManager
             }
         }
 
-        // Existing labels
+        // Existing labels + tracking
+        $h .= '<h4>Tracking</h4>';
+        $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
+            '<input type="hidden" name="securityToken" value="' . $token . '">' .
+            '<input type="hidden" name="jns_pl_action" value="poll_tracking">' .
+            '<button type="submit" class="btn btn-default btn-xs">Refresh tracking for this order</button></form> ';
+        $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline-flex;gap:6px;align-items:center">' .
+            '<input type="hidden" name="securityToken" value="' . $token . '">' .
+            '<input type="hidden" name="jns_pl_action" value="import_tracking">' .
+            '<input type="text" name="import_tracking_number" placeholder="Tracking # bought in ShipStation" style="width:260px">' .
+            '<button type="submit" class="btn btn-default btn-xs">Import tracking from ShipStation</button></form>';
+        $h .= '<p style="margin:6px 0;color:#43586b">Tracking shows in My Account and is emailed to the customer; ' .
+            'status updates by poll/webhook and Delivered moves the order to Delivered. ' .
+            'Old Ty Package Tracker history still displays after Ty is disabled.</p>';
         if ($labels) {
-            $h .= '<h4>Labels for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
+            $h .= '<table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Tracking status</th><th>ETA</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
             foreach ($labels as $lab) {
+                $labKey = (string)($lab['carrier_code'] ?? self::carrierKey($lab['service'] ?? ''));
+                $labUrl = self::trackingUrl($labKey, (string)$lab['tracking_number'], (string)($lab['tracking_url'] ?? ''));
                 $h .= '<tr><td>' . self::e(substr($lab['created_at'], 0, 16)) . '</td><td>' . self::e($lab['service']) .
-                    '</td><td>' . self::e($lab['tracking_number']) . '</td><td>$' . number_format((float)$lab['cost'], 2) .
-                    '</td><td>' . self::e($lab['status']) . '</td><td>';
+                    '</td><td>' . ($labUrl !== ''
+                        ? '<a href="' . self::e($labUrl) . '" target="_blank" rel="noopener noreferrer">' . self::e($lab['tracking_number']) . '</a>'
+                        : self::e($lab['tracking_number'])) .
+                    '</td><td><strong>' . self::e(self::trackingStatusLabel((string)($lab['tracking_status'] ?? 'label_created'))) . '</strong>' .
+                    (!empty($lab['tracking_detail']) ? '<br><small>' . self::e($lab['tracking_detail']) . '</small>' : '') .
+                    (!empty($lab['last_event']) ? '<br><small>' . self::e($lab['last_event']) .
+                        (!empty($lab['last_event_at']) ? ' (' . self::e(substr((string)$lab['last_event_at'], 0, 16)) . ')' : '') . '</small>' : '') .
+                    (!empty($lab['tracking_checked_at']) ? '<br><small>Checked ' . self::e(substr((string)$lab['tracking_checked_at'], 0, 16)) . '</small>' : '') .
+                    '</td><td>' . self::e(substr((string)($lab['estimated_delivery'] ?? ''), 0, 10)) .
+                    '</td><td>$' . number_format((float)$lab['cost'], 2) .
+                    '</td><td>' . self::e($lab['status']) .
+                    (!empty($lab['customer_notified_at']) ? '<br><small>Emailed ' . self::e(substr((string)$lab['customer_notified_at'], 0, 10)) . '</small>' : '') .
+                    '</td><td>';
                 $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
                     '<input type="hidden" name="jns_pl_action" value="reprint">' .
                     '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                     '<button type="submit" class="btn btn-default btn-xs">Reprint</button></form> ';
                 if ($lab['status'] !== 'voided') {
+                    $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
+                        '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                        '<input type="hidden" name="jns_pl_action" value="refresh_tracking">' .
+                        '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
+                        '<button type="submit" class="btn btn-default btn-xs">Refresh tracking</button></form> ';
+                    $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
+                        '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                        '<input type="hidden" name="jns_pl_action" value="email_tracking">' .
+                        '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
+                        '<button type="submit" class="btn btn-default btn-xs">Email tracking</button></form> ';
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline" onsubmit="return confirm(\'Void this label?\')">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
                         '<input type="hidden" name="jns_pl_action" value="void">' .

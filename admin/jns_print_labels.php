@@ -10,15 +10,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $messageStack->add_session('Security token mismatch.', 'error');
         zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
     }
+    $postAction = (string)($_POST['jns_pl_tools_action'] ?? '');
+    if ($postAction === 'poll_tracking') {
+        $poll = JnsPrintLabelsManager::pollTracking(25, 0, true);
+        $messageStack->add_session('Tracking poll: checked ' . $poll['checked'] . ', updated ' .
+            $poll['updated'] . ', errors ' . $poll['errors'] . '.', $poll['errors'] ? 'warning' : 'success');
+        zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
+    }
+    if ($postAction === 'register_webhooks') {
+        $res = JnsPrintLabelsManager::registerWebhooks();
+        $messageStack->add_session($res['message'], $res['ok'] ? 'success' : 'error');
+        zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
+    }
     $fields = ['allowed_profiles','ship_from_name','ship_from_phone','ship_from_street','ship_from_city',
         'ship_from_state','ship_from_postcode','ship_from_country','label_format','label_layout','shipped_status_id',
-        'low_balance_threshold','shipstation_funds_url','freight_provider_account_id','freight_default_class','freight_ready_time','freight_close_time'];
+        'low_balance_threshold','shipstation_funds_url','freight_provider_account_id','freight_default_class','freight_ready_time','freight_close_time',
+        'delivered_status_id','tracking_poll_minutes','store_url'];
     foreach ($fields as $f) JnsPrintLabelsManager::setSetting($f, trim((string)($_POST[$f] ?? '')));
     $apiKeyIn = trim((string)($_POST['shipstation_api_key'] ?? ''));
     if ($apiKeyIn !== '') JnsPrintLabelsManager::setSetting('shipstation_api_key', $apiKeyIn);
     if (!empty($_POST['clear_api_key'])) JnsPrintLabelsManager::setSetting('shipstation_api_key', '');
     JnsPrintLabelsManager::setSetting('demo_mode', !empty($_POST['demo_mode']) ? '1' : '0');
     JnsPrintLabelsManager::setSetting('freight_enabled', !empty($_POST['freight_enabled']) ? '1' : '0');
+    foreach (['tracking_enabled','tracking_email_shipped','tracking_email_delivered',
+              'tracking_email_exception','tracking_auto_refresh'] as $tf) {
+        JnsPrintLabelsManager::setSetting($tf, !empty($_POST[$tf]) ? '1' : '0');
+    }
     $messageStack->add_session('Shipping Labels settings saved.', 'success');
     zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
 }
@@ -73,8 +90,44 @@ freight too — no real booking.</p>
 <p><label>Default freight class <input type="text" name="freight_default_class" size="6" value="<?php echo $val('freight_default_class','50'); ?>"></label>
 <label>Pickup ready time <input type="time" name="freight_ready_time" value="<?php echo $val('freight_ready_time','09:00'); ?>"></label>
 <label>Pickup close time <input type="time" name="freight_close_time" value="<?php echo $val('freight_close_time','15:00'); ?>"></label></p>
+<h3>ShipStation Tracking (replaces Ty Package Tracker)</h3>
+<p>Tracking is saved on the order, shown in <strong>My Account</strong> and the admin
+order panel, and emailed to the customer with a carrier link. Status updates by
+<strong>poll</strong> (cron URL below, or Refresh buttons) and ShipStation
+<strong>webhook</strong> (track_event_v2). When tracking shows Delivered, the order
+moves to the Delivered status and the customer is emailed. Old Ty Package Tracker
+history still displays after Ty is disabled — disable Ty in Plugin Manager once
+tracking is verified; do not uninstall it (that deletes its carrier settings).</p>
+<p><label><input type="checkbox" name="tracking_enabled" value="1"<?php echo JnsPrintLabelsManager::setting('tracking_enabled','1')==='1' ? ' checked' : ''; ?>>
+ Enable tracking</label>
+<label><input type="checkbox" name="tracking_email_shipped" value="1"<?php echo JnsPrintLabelsManager::setting('tracking_email_shipped','1')==='1' ? ' checked' : ''; ?>>
+ Email customer when shipped</label>
+<label><input type="checkbox" name="tracking_email_delivered" value="1"<?php echo JnsPrintLabelsManager::setting('tracking_email_delivered','1')==='1' ? ' checked' : ''; ?>>
+ Email customer when delivered</label>
+<label><input type="checkbox" name="tracking_email_exception" value="1"<?php echo JnsPrintLabelsManager::setting('tracking_email_exception','0')==='1' ? ' checked' : ''; ?>>
+ Email customer on delivery exception</label>
+<label><input type="checkbox" name="tracking_auto_refresh" value="1"<?php echo JnsPrintLabelsManager::setting('tracking_auto_refresh','1')==='1' ? ' checked' : ''; ?>>
+ Auto-refresh stale tracking when admin opens an order</label></p>
+<p><label>Delivered status ID (blank = auto-detect) <input type="text" name="delivered_status_id" size="4" value="<?php echo $val('delivered_status_id',''); ?>"></label>
+<label>Poll stale after (minutes) <input type="text" name="tracking_poll_minutes" size="5" value="<?php echo $val('tracking_poll_minutes','180'); ?>"></label>
+<label>Store URL override <input type="text" name="store_url" size="40" value="<?php echo $val('store_url',''); ?>" placeholder="https://yourstore.com/"></label></p>
+<p>Cron poll URL (run every 1–3 hours; keep secret):<br>
+<code><?php echo jpl_e(JnsPrintLabelsManager::trackingEndpointUrl() . '&action=poll'); ?></code></p>
 <p><button type="submit" class="btn btn-primary">Save Settings</button></p>
 </form>
+<form method="post" action="<?php echo zen_href_link(FILENAME_JNS_PRINT_LABELS); ?>" style="display:inline">
+<?php echo $token; ?>
+<input type="hidden" name="jns_pl_tools_action" value="poll_tracking">
+<button type="submit" class="btn btn-default">Refresh tracking now (all open labels)</button>
+</form>
+<form method="post" action="<?php echo zen_href_link(FILENAME_JNS_PRINT_LABELS); ?>" style="display:inline">
+<?php echo $token; ?>
+<input type="hidden" name="jns_pl_tools_action" value="register_webhooks">
+<button type="submit" class="btn btn-default">Register ShipStation tracking webhook</button>
+</form>
+<p><small>Webhook URL is the same secret endpoint above (POST). If your store is
+behind Cloudflare/a firewall, allow POSTs to
+<code>index.php?main_page=jns_shipping_tracking</code> or rely on the cron poll.</small></p>
 <h2>Recent activity</h2>
 <table class="table table-condensed table-striped"><thead><tr><th>When</th><th>Order</th><th>Who</th><th>Action</th><th>Detail</th></tr></thead><tbody>
 <?php foreach (JnsPrintLabelsManager::recentAudit(50) as $row) { ?>
