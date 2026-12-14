@@ -12,12 +12,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     $fields = ['allowed_profiles','ship_from_name','ship_from_phone','ship_from_street','ship_from_city',
         'ship_from_state','ship_from_postcode','ship_from_country','label_format','label_layout','shipped_status_id',
-        'low_balance_threshold','shipstation_funds_url'];
+        'low_balance_threshold','shipstation_funds_url','freight_provider_account_id','freight_default_class','freight_ready_time','freight_close_time'];
     foreach ($fields as $f) JnsPrintLabelsManager::setSetting($f, trim((string)($_POST[$f] ?? '')));
     $apiKeyIn = trim((string)($_POST['shipstation_api_key'] ?? ''));
     if ($apiKeyIn !== '') JnsPrintLabelsManager::setSetting('shipstation_api_key', $apiKeyIn);
     if (!empty($_POST['clear_api_key'])) JnsPrintLabelsManager::setSetting('shipstation_api_key', '');
     JnsPrintLabelsManager::setSetting('demo_mode', !empty($_POST['demo_mode']) ? '1' : '0');
+    JnsPrintLabelsManager::setSetting('freight_enabled', !empty($_POST['freight_enabled']) ? '1' : '0');
     $messageStack->add_session('Shipping Labels settings saved.', 'success');
     zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
 }
@@ -59,6 +60,19 @@ ShipStation must enable the add-funds API endpoint for your account; otherwise
 use the Payments &amp; Subscription link in the panel.</p>
 <p><label>Low-balance warning under $ <input type="text" name="low_balance_threshold" size="8" value="<?php echo $val('low_balance_threshold','25'); ?>"></label></p>
 <p><label>ShipStation funds/billing URL <input type="text" name="shipstation_funds_url" size="60" value="<?php echo $val('shipstation_funds_url','https://ship11.shipstation.com/settings/payments-subscription'); ?>"></label></p>
+<h3>Freight (LTL) booking</h3>
+<p>The order panel also books pallet freight through your ShipStation freight
+provider (Worldwide Express/Unishippers connected in ShipStation): pallet
+count/dims/weight, freight class/NMFC, delivery type and accessorials,
+carrier offers, confirm exact cost, book, print BOL/pallet documents, PRO and
+pickup confirmation saved, refresh PRO, cancel booking. Demo mode mocks
+freight too — no real booking.</p>
+<p><label><input type="checkbox" name="freight_enabled" value="1"<?php echo JnsPrintLabelsManager::setting('freight_enabled','1')==='1' ? ' checked' : ''; ?>>
+ Enable freight booking in the order panel</label></p>
+<p><label>Freight Provider Account ID (blank = auto-discover) <input type="text" name="freight_provider_account_id" size="40" value="<?php echo $val('freight_provider_account_id'); ?>"></label></p>
+<p><label>Default freight class <input type="text" name="freight_default_class" size="6" value="<?php echo $val('freight_default_class','50'); ?>"></label>
+<label>Pickup ready time <input type="time" name="freight_ready_time" value="<?php echo $val('freight_ready_time','09:00'); ?>"></label>
+<label>Pickup close time <input type="time" name="freight_close_time" value="<?php echo $val('freight_close_time','15:00'); ?>"></label></p>
 <p><button type="submit" class="btn btn-primary">Save Settings</button></p>
 </form>
 <h2>Recent activity</h2>

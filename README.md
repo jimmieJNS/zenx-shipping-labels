@@ -1,7 +1,7 @@
 # zenX Shipping Labels
 
-Buy and print ShipStation API v2 parcel labels from the Zen Cart admin
-order-edit page — no need to open ShipStation.
+Buy and print ShipStation API v2 parcel labels and book LTL freight
+from the Zen Cart admin order-edit page — no need to open ShipStation.
 
 - Package count, weight and dimensions (prefilled from the order when
   package/product dimension data exists; editable either way)
@@ -44,11 +44,39 @@ check packages/weight/dimensions, **Get Rates**, pick a service,
 confirm the exact cost, tick “Yes, buy this label”, then
 **Buy & Print Label**. Tracking is saved; **Reprint**/**Void** anytime.
 
+## Freight (LTL) booking
+
+The same order panel books pallet freight through the freight provider
+connected in ShipStation (Worldwide Express/Unishippers):
+
+1. Freight Step 1: pallets, total weight, pallet L/W/H, pieces/cartons,
+   freight class, NMFC (optional), description, delivery type
+   (Residential, Commercial no dock/dock, Construction, Terminal
+   pickup) and accessorials (liftgate, inside, appointment, notify,
+   hold at terminal, residential/construction, pickup options).
+   Class/NMFC prefill from product freight fields when present.
+2. **Get Freight Rates** — carrier offers with total cost and transit.
+3. Freight Step 2: pick a carrier, set pickup date and ready/close
+   times, confirm the exact cost, tick "Yes, book this freight".
+4. **Book Freight** — booking dispatches the carrier and charges the
+   freight account. The BOL PDF opens for printing; BOL number, PRO
+   number (often assigned after pickup — use **Refresh PRO**), pickup
+   confirmation, cost and status are saved on the panel.
+   **Print BOL** reprints documents; **Cancel Freight** cancels with
+   the carrier (usually impossible after pickup).
+
+Freight cannot deliver to a PO Box (use Terminal pickup or a street
+address). Settings (Tools > Shipping Labels): enable/disable freight,
+Freight Provider Account ID (blank = auto-discover), default class,
+pickup ready/close times. Demo mode mocks freight quotes/bookings/BOL
+with no API call and no real booking. A quote is not a locked rate;
+offers expire server-side, so book promptly or re-quote.
+
 ## Uninstall
 
 Admin > Modules > Plugin Manager > uninstall **zenX Shipping Labels**.
 This removes the Tools menu entry and its admin-profile registration.
-Label, audit, funds and settings tables are **retained** so tracking
+Label, freight, audit, funds and settings tables are **retained** so tracking
 and purchase history are not destroyed; reinstalling picks them back up.
 
 Complete purge (optional, irreversible — back up first). Replace
@@ -59,6 +87,7 @@ DROP TABLE IF EXISTS PREFIX_zenx_labels;
 DROP TABLE IF EXISTS PREFIX_zenx_labels_audit;
 DROP TABLE IF EXISTS PREFIX_zenx_labels_funds;
 DROP TABLE IF EXISTS PREFIX_zenx_labels_settings;
+DROP TABLE IF EXISTS PREFIX_zenx_freight_shipments;
 ```
 
 Then delete the `zc_plugins/JnsPrintLabels` folder.

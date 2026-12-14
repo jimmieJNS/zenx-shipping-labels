@@ -1,8 +1,9 @@
 <?php
 /**
  * zenX Shipping Labels manager.
- * Buy & print ShipStation API v2 parcel labels from admin Orders > Edit.
- * Quote first, confirm cost, then buy. Demo mode = mock, no API call.
+ * Buy & print ShipStation API v2 parcel labels AND book LTL freight
+ * from admin Orders > Edit. Quote first, confirm cost, then buy/book.
+ * Demo mode = mock, no API call, no real label or freight booking.
  * @license GNU General Public License v2.0
  */
 class JnsPrintLabelsManager
@@ -71,6 +72,33 @@ class JnsPrintLabelsManager
             created_at DATETIME NOT NULL,
             updated_at DATETIME NULL,
             PRIMARY KEY (id), UNIQUE KEY uniq_funds_idem (idempotency_key), KEY idx_funds_order (orders_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_freight_shipments') . " (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            orders_id INT NOT NULL,
+            freight_shipment_id VARCHAR(64) NOT NULL DEFAULT '',
+            shipment_id VARCHAR(64) NOT NULL DEFAULT '',
+            offer_id VARCHAR(128) NOT NULL DEFAULT '',
+            carrier_name VARCHAR(128) NOT NULL DEFAULT '',
+            carrier_scac VARCHAR(16) NOT NULL DEFAULT '',
+            service VARCHAR(128) NOT NULL DEFAULT '',
+            cost DECIMAL(10,2) NOT NULL DEFAULT 0,
+            currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+            status VARCHAR(32) NOT NULL DEFAULT 'booked',
+            bol_number VARCHAR(64) NOT NULL DEFAULT '',
+            pro_number VARCHAR(64) NOT NULL DEFAULT '',
+            confirmation_number VARCHAR(64) NOT NULL DEFAULT '',
+            pickup_date DATE NULL,
+            documents_json TEXT NULL,
+            bol_pdf LONGTEXT NULL,
+            details_json TEXT NULL,
+            idempotency_key VARCHAR(64) NOT NULL,
+            admin_id INT NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            cancelled_at DATETIME NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uniq_freight_idem (idempotency_key),
+            KEY idx_freight_order (orders_id)
         ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
         $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_labels_settings') . " (
             setting_key VARCHAR(64) NOT NULL,
@@ -331,12 +359,26 @@ class JnsPrintLabelsManager
         $hasDims = false;
         $cols = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE 'products_length'");
         if (!$cols->EOF) $hasDims = true;
+        $hasFreightCols = false;
+        $fc = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE 'products_freightquote_class'");
+        if (!$fc->EOF) $hasFreightCols = true;
+        $freightClass = ''; $freightNmfc = ''; $units = 0;
         $sql = "SELECT op.products_quantity, p.products_weight" .
             ($hasDims ? ", p.products_length, p.products_width, p.products_height" : "") .
+            ($hasFreightCols ? ", p.products_freightquote_class, p.products_freightquote_nmfc" : "") .
             " FROM " . TABLE_ORDERS_PRODUCTS . " op LEFT JOIN " . TABLE_PRODUCTS .
             " p ON p.products_id=op.products_id WHERE op.orders_id=" . (int)$oID;
         $pr = $db->Execute($sql);
         while (!$pr->EOF) {
+            $units += (float)$pr->fields['products_quantity'];
+            if ($hasFreightCols) {
+                if ($freightClass === '' && trim((string)($pr->fields['products_freightquote_class'] ?? '')) !== '') {
+                    $freightClass = trim((string)$pr->fields['products_freightquote_class']);
+                }
+                if ($freightNmfc === '' && trim((string)($pr->fields['products_freightquote_nmfc'] ?? '')) !== '') {
+                    $freightNmfc = trim((string)$pr->fields['products_freightquote_nmfc']);
+                }
+            }
             $weight += (float)($pr->fields['products_weight'] ?? 0) * (float)$pr->fields['products_quantity'];
             if ($hasDims) {
                 $dims[0] = max($dims[0], (float)($pr->fields['products_length'] ?? 0));
@@ -382,8 +424,17 @@ class JnsPrintLabelsManager
         if ($pkgWeightEach === null || $pkgWeightEach <= 0) {
             $pkgWeightEach = $totalWeight > 0 ? $totalWeight / max(1, $pkgCount) : 1;
         }
+        $isPallet = stripos($parseText, 'pallet') !== false;
         return ['order' => $o, 'weight' => round($pkgWeightEach, 2), 'dims' => $pkgDims,
-                'ship_method' => $shipMethod, 'pkg_count' => $pkgCount, 'pkg_label' => $pkgLabel];
+                'ship_method' => $shipMethod, 'pkg_count' => $pkgCount, 'pkg_label' => $pkgLabel,
+                'freight' => [
+                    'pallets' => $isPallet ? max(1, $pkgCount) : 1,
+                    'dims' => $isPallet ? $pkgDims : [48, 40, 36],
+                    'total_weight' => round($totalWeight > 0 ? $totalWeight : max(1, $weight), 2),
+                    'pieces' => max(1, (int)ceil($units)),
+                    'class' => $freightClass,
+                    'nmfc' => $freightNmfc,
+                ]];
     }
 
     private static function shipTo($o)
@@ -441,6 +492,125 @@ class JnsPrintLabelsManager
             ];
         }
         return $pkgs;
+    }
+
+    /* ---------------- LTL freight booking ---------------- */
+
+    public static function freightClasses()
+    {
+        return ['50','55','60','65','70','77.5','85','92.5','100','110','125','150','175','200','250','300','400','500'];
+    }
+    private static function snapClass($class)
+    {
+        $class = trim((string)$class);
+        if (in_array($class, self::freightClasses(), true)) return $class;
+        $default = trim(self::setting('freight_default_class', '50'));
+        return in_array($default, self::freightClasses(), true) ? $default : '50';
+    }
+    /** Freight provider account: own setting > zenX Shipping config > discovery. */
+    private static function freightProviderId()
+    {
+        $own = trim(self::setting('freight_provider_account_id', ''));
+        if ($own !== '') return $own;
+        global $db;
+        $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
+            " WHERE configuration_key='MODULE_SHIPPING_SHIPSTATION_RATES_FREIGHT_PROVIDER_ACCOUNT_ID' LIMIT 1");
+        if (!$r->EOF && trim((string)$r->fields['configuration_value']) !== '') {
+            return trim((string)$r->fields['configuration_value']);
+        }
+        if (!empty($_SESSION['jns_pl_freight_provider'])) return (string)$_SESSION['jns_pl_freight_provider'];
+        $res = self::api('GET', '/v2/freight/provider_accounts');
+        if (!$res['ok']) return '';
+        $accounts = $res['data']['freight_provider_accounts'] ?? [];
+        $id = (string)($accounts[0]['freight_provider_account_id'] ?? '');
+        if ($id !== '') $_SESSION['jns_pl_freight_provider'] = $id;
+        return $id;
+    }
+    private static function freightAddress($addr, $locationType)
+    {
+        $addr['location_type'] = $locationType;
+        unset($addr['address_residential_indicator']);
+        return $addr;
+    }
+    /** Delivery type => [location_type, default accessorials]. */
+    public static function freightDeliveryTypes()
+    {
+        return [
+            'residential' => ['Residential / Home (liftgate)', 'residential',
+                ['residential_delivery' => true, 'liftgate_delivery' => true, 'notify_before_delivery' => true]],
+            'commercial_no_dock' => ['Commercial, no dock (liftgate)', 'commercial',
+                ['liftgate_delivery' => true, 'notify_before_delivery' => true]],
+            'commercial_dock' => ['Commercial with dock', 'commercial',
+                ['notify_before_delivery' => true]],
+            'construction' => ['Construction site', 'construction',
+                ['construction_site_delivery' => true, 'liftgate_delivery' => true, 'notify_before_delivery' => true]],
+            'terminal' => ['Terminal pickup (hold at carrier terminal)', 'carrier_terminal',
+                ['hold_at_terminal' => true]],
+        ];
+    }
+    private static function freightFromPost($data)
+    {
+        $types = self::freightDeliveryTypes();
+        $deliveryType = (string)($_POST['fr_delivery_type'] ?? 'residential');
+        if (!isset($types[$deliveryType])) $deliveryType = 'residential';
+        $accessorials = [];
+        foreach (['liftgate_delivery','inside_delivery','appointment_delivery','notify_before_delivery',
+                  'hold_at_terminal','residential_delivery','construction_site_delivery',
+                  'liftgate_pickup','inside_pickup'] as $k) {
+            $accessorials[$k] = !empty($_POST['fr_acc_' . $k]);
+        }
+        $pallets = max(1, min(20, (int)($_POST['fr_pallets'] ?? 1)));
+        $totalWeight = max(1, (float)($_POST['fr_weight'] ?? 1));
+        $pieces = max(1, (int)($_POST['fr_pieces'] ?? 1));
+        $description = trim((string)($_POST['fr_description'] ?? ''));
+        if ($description === '') $description = 'Flooring / building materials';
+        $commodity = [
+            'description' => substr($description, 0, 200),
+            'quantity' => max(1, (int)ceil($pieces / $pallets)),
+            'weight' => round($totalWeight / $pallets, 2),
+            'weight_unit' => 'pound',
+            'packaging_type' => 'carton',
+            'freight_class' => self::snapClass($_POST['fr_class'] ?? ''),
+        ];
+        $nmfc = trim((string)($_POST['fr_nmfc'] ?? ''));
+        if ($nmfc !== '') $commodity['nmfc_code'] = substr($nmfc, 0, 32);
+        $handlingUnits = [[
+            'type' => 'pallet',
+            'quantity' => $pallets,
+            'length' => max(1, (float)($_POST['fr_length'] ?? 48)),
+            'width' => max(1, (float)($_POST['fr_width'] ?? 40)),
+            'height' => max(1, (float)($_POST['fr_height'] ?? 36)),
+            'dimension_unit' => 'inch',
+            'stackable' => !empty($_POST['fr_stackable']),
+            'commodities' => [$commodity],
+        ]];
+        $shipFrom = self::freightAddress(self::shipFrom(), 'commercial');
+        $shipFrom['company_name'] = $shipFrom['name'];
+        $shipTo = self::freightAddress(self::shipTo($data['order']), $types[$deliveryType][1]);
+        return ['delivery_type' => $deliveryType, 'accessorials' => $accessorials,
+                'handling_units' => $handlingUnits, 'ship_from' => $shipFrom, 'ship_to' => $shipTo,
+                'form' => ['pallets' => $pallets, 'total_weight' => $totalWeight, 'pieces' => $pieces,
+                    'description' => $description, 'class' => $commodity['freight_class'], 'nmfc' => $nmfc,
+                    'length' => $handlingUnits[0]['length'], 'width' => $handlingUnits[0]['width'],
+                    'height' => $handlingUnits[0]['height'], 'stackable' => $handlingUnits[0]['stackable']]];
+    }
+    private static function downloadDocument($url)
+    {
+        if ($url === '') return '';
+        if (strpos($url, 'http') !== 0) $url = self::API_BASE . '/' . ltrim($url, '/');
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
+            CURLOPT_FOLLOWLOCATION => true, CURLOPT_HTTPHEADER => ['api-key: ' . self::apiKey()]]);
+        $body = (string)curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        return ($code >= 200 && $code < 300 && strpos($body, '%PDF') === 0) ? $body : '';
+    }
+    private static function nextWeekday()
+    {
+        $t = time();
+        do { $t += 86400; } while ((int)date('N', $t) >= 6);
+        return date('Y-m-d', $t);
     }
 
     /** Returns ['ok'=>bool,'message'=>str] or null. Streams PDF for reprint/buy-print. */
@@ -715,6 +885,222 @@ class JnsPrintLabelsManager
             $db->Execute("UPDATE " . self::table('zenx_labels') . " SET status='voided', voided_at=NOW() WHERE id=" . $rowId);
             self::audit($oID, $rowId, 'void', (string)$r->fields['tracking_number']);
             return ['ok' => true, 'message' => 'Label voided: ' . $r->fields['tracking_number']];
+        }
+        if ($action === 'freight_quote') {
+            if (self::setting('freight_enabled', '1') !== '1') {
+                return ['ok' => false, 'message' => 'Freight booking is turned off in Tools > Shipping Labels settings.'];
+            }
+            $fr = self::freightFromPost($data);
+            if (self::isPoBox($data['order']) && $fr['delivery_type'] !== 'terminal') {
+                return ['ok' => false, 'message' => 'Freight cannot deliver to a PO Box. Use Terminal pickup, or fix the delivery address to a street address.'];
+            }
+            if (self::demoMode()) {
+                $lb = $fr['form']['total_weight'];
+                $offers = [
+                    ['offer_id' => 'demo-freight-estes', 'carrier_name' => 'ESTES (DEMO)', 'carrier_scac' => 'EXLA',
+                     'service_name' => 'Standard LTL', 'total_charges' => round(170 + 0.42 * $lb, 2),
+                     'transit_days' => 3, 'estimated_delivery_date' => '', 'quote_expiration_date' => ''],
+                    ['offer_id' => 'demo-freight-xpo', 'carrier_name' => 'XPO (DEMO)', 'carrier_scac' => 'CNWY',
+                     'service_name' => 'Standard LTL', 'total_charges' => round(195 + 0.48 * $lb, 2),
+                     'transit_days' => 2, 'estimated_delivery_date' => '', 'quote_expiration_date' => ''],
+                ];
+            } else {
+                $providerId = self::freightProviderId();
+                if ($providerId === '') {
+                    return ['ok' => false, 'message' => 'Freight quote failed: no freight provider account found. Connect Worldwide Express/Unishippers in ShipStation, or set the Freight Provider Account ID in Tools > Shipping Labels.'];
+                }
+                $res = self::api('POST', '/v2/freight/quotes', [
+                    'freight_provider_account_id' => $providerId,
+                    'ship_from' => $fr['ship_from'],
+                    'ship_to' => $fr['ship_to'],
+                    'handling_units' => $fr['handling_units'],
+                    'accessorials' => $fr['accessorials'],
+                ]);
+                if (!$res['ok']) {
+                    self::audit($oID, 0, 'freight_quote_failed', $res['error']);
+                    return ['ok' => false, 'message' => 'Freight quote failed: ' . $res['error']];
+                }
+                $offers = [];
+                foreach (($res['data']['quotes'] ?? []) as $q) {
+                    if ((float)($q['total_charges'] ?? 0) <= 0 || empty($q['offer_id'])) continue;
+                    $offers[] = $q;
+                }
+                usort($offers, static function ($a, $b) {
+                    return (float)$a['total_charges'] <=> (float)$b['total_charges'];
+                });
+                if (!$offers) {
+                    self::audit($oID, 0, 'freight_quote_failed', 'no offers');
+                    return ['ok' => false, 'message' => 'Freight: no carrier offers returned for this lane. Check pallet weight/dims/class and delivery address.'];
+                }
+            }
+            $_SESSION['jns_pl_freight_quote_' . $oID] = ['freight' => $fr, 'offers' => $offers, 'time' => time()];
+            self::audit($oID, 0, 'freight_quote', count($offers) . ' offers, ' . $fr['form']['pallets'] .
+                ' pallet(s) ' . $fr['form']['total_weight'] . ' lb class ' . $fr['form']['class'] .
+                (self::demoMode() ? ' (demo)' : ''));
+            return ['ok' => true, 'message' => 'Freight: ' . count($offers) . ' offer(s) quoted. Pick one, set pickup, confirm cost, then Book Freight.'];
+        }
+
+        if ($action === 'freight_book') {
+            global $db;
+            $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
+            if ($idem === '') return ['ok' => false, 'message' => 'Freight: missing idempotency key.'];
+            $existing = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+            if (!$existing->EOF) {
+                return ['ok' => true, 'message' => 'Freight already booked (BOL ' .
+                    $existing->fields['bol_number'] . '). Use Print BOL. It was not booked again.'];
+            }
+            $quote = $_SESSION['jns_pl_freight_quote_' . $oID] ?? null;
+            if (!$quote || time() - (int)$quote['time'] > 1800) {
+                return ['ok' => false, 'message' => 'Freight quote expired. Get freight rates again before booking.'];
+            }
+            $offerId = (string)($_POST['offer_id'] ?? '');
+            $offer = null;
+            foreach ($quote['offers'] as $q) if ((string)($q['offer_id'] ?? '') === $offerId) $offer = $q;
+            if (!$offer) return ['ok' => false, 'message' => 'Freight: pick a quoted offer first.'];
+            $cost = round((float)($offer['total_charges'] ?? 0), 2);
+            if (empty($_POST['confirm_freight_cost']) || abs((float)($_POST['confirm_freight_amount'] ?? -1) - $cost) > 0.005) {
+                return ['ok' => false, 'message' => 'Freight: confirm the exact cost $' . number_format($cost, 2) . ' before booking.'];
+            }
+            $pickupDate = trim((string)($_POST['fr_pickup_date'] ?? ''));
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $pickupDate)) $pickupDate = self::nextWeekday();
+            $ready = preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', (string)($_POST['fr_ready_time'] ?? ''))
+                ? (string)$_POST['fr_ready_time'] : self::setting('freight_ready_time', '09:00');
+            $close = preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', (string)($_POST['fr_close_time'] ?? ''))
+                ? (string)$_POST['fr_close_time'] : self::setting('freight_close_time', '15:00');
+            $fr = $quote['freight'];
+            $carrierName = (string)($offer['carrier_name'] ?? 'Freight');
+            $service = trim($carrierName . ' ' . (string)($offer['service_name'] ?? 'LTL'));
+            if (self::demoMode()) {
+                $freightId = 'demo-freight-' . substr(md5($idem), 0, 12);
+                $shipmentId = 'demo-shipment';
+                $bol = 'DEMO-BOL-' . strtoupper(substr(md5($idem . 'b'), 0, 8));
+                $pro = 'DEMO-PRO-' . strtoupper(substr(md5($idem . 'p'), 0, 8));
+                $confirmation = 'DEMO-PU-' . strtoupper(substr(md5($idem . 'c'), 0, 6));
+                $status = 'booked';
+                $documents = [['type' => 'BILL_OF_LADING', 'url' => '']];
+                $pdf = self::demoPdf($oID, 'DEMO BILL OF LADING - ' . $service, 'BOL ' . $bol . ' PRO ' . $pro);
+            } else {
+                $res = self::api('POST', '/v2/freight/shipments', [
+                    'offer_id' => $offerId,
+                    'ship_from' => $fr['ship_from'],
+                    'ship_to' => $fr['ship_to'],
+                    'handling_units' => $fr['handling_units'],
+                    'pickup_details' => ['pickup_date' => $pickupDate, 'ready_time' => $ready,
+                        'close_time' => $close, 'location_type' => 'commercial'],
+                    'references' => [['type' => 'sales_order', 'value' => 'Order ' . (int)$oID]],
+                ]);
+                if (!$res['ok']) {
+                    self::audit($oID, 0, 'freight_book_failed', $service . ' $' . number_format($cost, 2) . ': ' . $res['error']);
+                    return ['ok' => false, 'message' => 'Freight booking failed: ' . $res['error'] . ' No booking was made. Get fresh rates and try again.'];
+                }
+                $d = $res['data'];
+                $freightId = (string)($d['freight_shipment_id'] ?? '');
+                $shipmentId = (string)($d['shipment_id'] ?? '');
+                $bol = (string)($d['bol_number'] ?? '');
+                $pro = (string)($d['pro_number'] ?? '');
+                $confirmation = (string)($d['confirmation_number'] ?? '');
+                $status = (string)($d['status'] ?? 'booked');
+                $documents = is_array($d['documents'] ?? null) ? $d['documents'] : [];
+                $pdf = '';
+                foreach ($documents as $doc) {
+                    if (!empty($doc['url'])) { $pdf = self::downloadDocument((string)$doc['url']); if ($pdf !== '') break; }
+                }
+            }
+            $db->Execute("INSERT INTO " . self::table('zenx_freight_shipments') .
+                " (orders_id,freight_shipment_id,shipment_id,offer_id,carrier_name,carrier_scac,service,cost,currency,status,bol_number,pro_number,confirmation_number,pickup_date,documents_json,bol_pdf,details_json,idempotency_key,admin_id,created_at) VALUES (" .
+                (int)$oID . ",'" . zen_db_input($freightId) . "','" . zen_db_input($shipmentId) . "','" .
+                zen_db_input($offerId) . "','" . zen_db_input($carrierName) . "','" .
+                zen_db_input((string)($offer['carrier_scac'] ?? '')) . "','" . zen_db_input($service) . "'," .
+                number_format($cost, 2, '.', '') . ",'USD','" . zen_db_input($status) . "','" .
+                zen_db_input($bol) . "','" . zen_db_input($pro) . "','" . zen_db_input($confirmation) . "','" .
+                zen_db_input($pickupDate) . "','" . zen_db_input(json_encode($documents)) . "','" .
+                zen_db_input(base64_encode($pdf)) . "','" .
+                zen_db_input(json_encode(['form' => $fr['form'], 'delivery_type' => $fr['delivery_type'],
+                    'accessorials' => $fr['accessorials'], 'ready_time' => $ready, 'close_time' => $close])) . "','" .
+                zen_db_input($idem) . "'," . (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+            $rowId = (int)$db->Insert_ID();
+            self::audit($oID, $rowId, 'freight_book', $service . ' $' . number_format($cost, 2) .
+                ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
+                (self::demoMode() ? ' (demo, no real booking)' : ''));
+            unset($_SESSION['jns_pl_freight_quote_' . $oID]);
+            if (!empty($_POST['fr_mark_shipped'])) {
+                $statusId = (int)self::setting('shipped_status_id', '');
+                if ($statusId <= 0) $statusId = self::detectShippedStatusId();
+                $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
+                    ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
+                $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY .
+                    " (orders_id,orders_status_id,date_added,customer_notified,comments) VALUES (" .
+                    (int)$oID . "," . $statusId . ",NOW(),0,'" .
+                    zen_db_input('Freight booked: ' . $service . ' BOL ' . $bol .
+                        ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate) . "')");
+                self::audit($oID, $rowId, 'freight_mark_shipped', 'status ' . $statusId);
+            }
+            if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'bol-order-' . $oID . '.pdf');
+            return ['ok' => true, 'message' => 'Freight booked: ' . $service . ' $' . number_format($cost, 2) .
+                ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
+                '. Use Print BOL for documents.'];
+        }
+
+        if ($action === 'freight_reprint' || $action === 'freight_cancel' || $action === 'freight_refresh') {
+            global $db;
+            $rowId = (int)($_POST['freight_row_id'] ?? 0);
+            $r = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE id=" . $rowId . " AND orders_id=" . (int)$oID . " LIMIT 1");
+            if ($r->EOF) return ['ok' => false, 'message' => 'Freight shipment not found.'];
+            $row = $r->fields;
+            if ($action === 'freight_reprint') {
+                $pdf = base64_decode((string)$row['bol_pdf']);
+                if ($pdf === '' && !self::demoMode()) {
+                    foreach ((json_decode((string)$row['documents_json'], true) ?: []) as $doc) {
+                        if (!empty($doc['url'])) { $pdf = self::downloadDocument((string)$doc['url']); if ($pdf !== '') break; }
+                    }
+                    if ($pdf !== '') {
+                        $db->Execute("UPDATE " . self::table('zenx_freight_shipments') . " SET bol_pdf='" .
+                            zen_db_input(base64_encode($pdf)) . "' WHERE id=" . $rowId);
+                    }
+                }
+                if ($pdf === '') return ['ok' => false, 'message' => 'No BOL PDF stored yet. Use Refresh to fetch documents from ShipStation.'];
+                self::audit($oID, $rowId, 'freight_reprint_bol', (string)$row['bol_number']);
+                self::streamPdf($pdf, 'bol-order-' . $oID . '.pdf');
+            }
+            if ($action === 'freight_refresh') {
+                if (self::demoMode() || strpos((string)$row['freight_shipment_id'], 'demo-') === 0) {
+                    return ['ok' => true, 'message' => 'Demo freight shipment: BOL ' . $row['bol_number'] . ' PRO ' . $row['pro_number'] . ' (no API call).'];
+                }
+                $res = self::api('GET', '/v2/freight/shipments/' . urlencode($row['freight_shipment_id']));
+                if (!$res['ok']) return ['ok' => false, 'message' => 'Freight refresh failed: ' . $res['error']];
+                $d = $res['data'];
+                $documents = is_array($d['documents'] ?? null) ? $d['documents'] : (json_decode((string)$row['documents_json'], true) ?: []);
+                $pdf = base64_decode((string)$row['bol_pdf']);
+                if ($pdf === '') {
+                    foreach ($documents as $doc) {
+                        if (!empty($doc['url'])) { $pdf = self::downloadDocument((string)$doc['url']); if ($pdf !== '') break; }
+                    }
+                }
+                $db->Execute("UPDATE " . self::table('zenx_freight_shipments') . " SET status='" .
+                    zen_db_input((string)($d['status'] ?? $row['status'])) . "', bol_number='" .
+                    zen_db_input((string)($d['bol_number'] ?? $row['bol_number'])) . "', pro_number='" .
+                    zen_db_input((string)($d['pro_number'] ?? $row['pro_number'])) . "', confirmation_number='" .
+                    zen_db_input((string)($d['confirmation_number'] ?? $row['confirmation_number'])) .
+                    "', documents_json='" . zen_db_input(json_encode($documents)) . "', bol_pdf='" .
+                    zen_db_input(base64_encode($pdf)) . "' WHERE id=" . $rowId);
+                self::audit($oID, $rowId, 'freight_refresh', 'status ' . ($d['status'] ?? '') . ' PRO ' . ($d['pro_number'] ?? 'pending'));
+                return ['ok' => true, 'message' => 'Freight refreshed: status ' . ($d['status'] ?? $row['status']) .
+                    ', BOL ' . ($d['bol_number'] ?? $row['bol_number']) . ', PRO ' . (($d['pro_number'] ?? '') ?: 'pending') . '.'];
+            }
+            // freight_cancel
+            if ($row['status'] === 'cancelled') return ['ok' => false, 'message' => 'Freight already cancelled.'];
+            $pickupNote = '';
+            if (!self::demoMode() && strpos((string)$row['freight_shipment_id'], 'demo-') !== 0) {
+                $res = self::api('DELETE', '/v2/freight/shipments/' . urlencode($row['freight_shipment_id']));
+                if (!$res['ok']) return ['ok' => false, 'message' => 'Freight cancel failed: ' . $res['error'] . ' It may already be picked up; call the carrier/ShipStation.'];
+                $pickupNote = !empty($res['data']['pickup_cancelled']) ? ' Pickup cancelled too.' : ' Pickup cancellation not confirmed by carrier.';
+            }
+            $db->Execute("UPDATE " . self::table('zenx_freight_shipments') .
+                " SET status='cancelled', cancelled_at=NOW() WHERE id=" . $rowId);
+            self::audit($oID, $rowId, 'freight_cancel', (string)$row['bol_number'] . $pickupNote);
+            return ['ok' => true, 'message' => 'Freight cancelled: BOL ' . $row['bol_number'] . '.' . $pickupNote];
         }
         return null;
     }
@@ -995,6 +1381,131 @@ class JnsPrintLabelsManager
             }
             $h .= '<script>(function(){var amt=document.getElementById("jns-pl-amount"),btn=document.getElementById("jns-pl-buy-btn"),chk=document.getElementById("jns-pl-confirm"),svc=document.getElementById("jns-pl-sel-svc");function sync(){var r=document.querySelector("#zenx-print-labels input[name=rate_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Buy & Print Label \u2014 $"+Number(r.dataset.amount).toFixed(2);if(svc)svc.textContent=r.dataset.service;}var low=r&&r.dataset.requires==="1"&&r.dataset.balance!==""&&parseFloat(r.dataset.balance)<parseFloat(r.dataset.amount);var w=document.getElementById("jns-pl-lowwarn");if(w){w.style.display=low?"block":"none";if(low)w.textContent="ShipStation Balance $"+Number(r.dataset.balance).toFixed(2)+" is below this label cost $"+Number(r.dataset.amount).toFixed(2)+". Add funds above, then buy.";}btn.disabled=!chk.checked||low;}document.querySelectorAll("#zenx-print-labels input[name=rate_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
             $h .= '</form>';
+        }
+
+        // ---- Freight (LTL) booking ----
+        if (self::setting('freight_enabled', '1') === '1') {
+            $frQuote = $_SESSION['jns_pl_freight_quote_' . $oID] ?? null;
+            $frForm = $frQuote['freight']['form'] ?? null;
+            $frDefaults = $data['freight'];
+            $frDelivery = $frQuote['freight']['delivery_type'] ??
+                (trim((string)($o['delivery_company'] ?? '')) !== '' ? 'commercial_no_dock' : 'residential');
+            $frAcc = $frQuote['freight']['accessorials'] ??
+                (self::freightDeliveryTypes()[$frDelivery][2] + ['inside_delivery' => false,
+                    'appointment_delivery' => false, 'liftgate_pickup' => false, 'inside_pickup' => false]);
+            $frVal = static function ($key, $fallback) use ($frForm) {
+                return $frForm[$key] ?? $fallback;
+            };
+            $h .= '<hr style="border:0;border-top:2px solid #b6c6d6;margin:18px 0">';
+            $h .= '<h3>Freight (LTL) Booking' . (self::demoMode() ? ' <span style="color:#b00">(DEMO - no real booking)</span>' : '') . '</h3>';
+            $h .= '<p style="margin:0 0 8px;color:#43586b">Pallet freight through your ShipStation freight provider (Worldwide Express/Unishippers). ' .
+                'Get rates, pick a carrier, confirm the exact cost, then book — BOL/pallet documents, PRO and pickup confirmation are saved here.</p>';
+            if (self::isPoBox($o)) {
+                $h .= '<p class="jns-pl-lowwarn">PO Box address — freight cannot deliver to a PO Box. Use Terminal pickup or a street address.</p>';
+            }
+            $h .= '<p class="jns-pl-step">Freight Step 1 — Pallet &amp; Get Freight Rates</p>';
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
+            $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+            $h .= '<input type="hidden" name="jns_pl_action" value="freight_quote">';
+            $h .= '<label>Pallets <input type="number" name="fr_pallets" value="' . (int)$frVal('pallets', $frDefaults['pallets']) . '" min="1" max="20" style="width:60px"></label> ';
+            $h .= '<label>Total weight lb <input type="number" step="0.01" name="fr_weight" value="' . self::e($frVal('total_weight', $frDefaults['total_weight'])) . '" style="width:90px"></label> ';
+            $h .= '<label>L <input type="number" step="0.1" name="fr_length" value="' . self::e($frVal('length', $frDefaults['dims'][0])) . '" style="width:60px"></label> ';
+            $h .= '<label>W <input type="number" step="0.1" name="fr_width" value="' . self::e($frVal('width', $frDefaults['dims'][1])) . '" style="width:60px"></label> ';
+            $h .= '<label>H <input type="number" step="0.1" name="fr_height" value="' . self::e($frVal('height', $frDefaults['dims'][2])) . '" style="width:60px"></label> ';
+            $h .= '<label>Pieces/cartons <input type="number" name="fr_pieces" value="' . (int)$frVal('pieces', $frDefaults['pieces']) . '" min="1" style="width:70px"></label> ';
+            $h .= '<label>Freight class <select name="fr_class">';
+            $selClass = self::snapClass($frVal('class', $frDefaults['class']));
+            foreach (self::freightClasses() as $fc) {
+                $h .= '<option value="' . $fc . '"' . ($fc === $selClass ? ' selected' : '') . '>' . $fc . '</option>';
+            }
+            $h .= '</select></label> ';
+            $h .= '<label>NMFC <input type="text" name="fr_nmfc" value="' . self::e($frVal('nmfc', $frDefaults['nmfc'])) . '" style="width:110px" placeholder="optional"></label> ';
+            $h .= '<label>Description <input type="text" name="fr_description" value="' . self::e($frVal('description', 'Flooring / building materials')) . '" style="width:240px"></label> ';
+            $h .= '<label>Delivery type <select name="fr_delivery_type" id="jns-pl-fr-delivery">';
+            foreach (self::freightDeliveryTypes() as $key => $type) {
+                $h .= '<option value="' . $key . '"' . ($key === $frDelivery ? ' selected' : '') . '>' . self::e($type[0]) . '</option>';
+            }
+            $h .= '</select></label> ';
+            $accLabels = ['liftgate_delivery' => 'Liftgate delivery', 'inside_delivery' => 'Inside delivery',
+                'appointment_delivery' => 'Appointment', 'notify_before_delivery' => 'Notify before delivery',
+                'hold_at_terminal' => 'Hold at terminal', 'residential_delivery' => 'Residential',
+                'construction_site_delivery' => 'Construction site', 'liftgate_pickup' => 'Liftgate pickup',
+                'inside_pickup' => 'Inside pickup'];
+            foreach ($accLabels as $k => $label) {
+                $h .= '<label><input type="checkbox" name="fr_acc_' . $k . '" value="1"' .
+                    (!empty($frAcc[$k]) ? ' checked' : '') . '> ' . $label . '</label> ';
+            }
+            $h .= '<label><input type="checkbox" name="fr_stackable" value="1"' .
+                (!empty($frVal('stackable', false)) ? ' checked' : '') . '> Stackable</label> ';
+            $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Freight Rates</button></form>';
+            if (!$frQuote || empty($frQuote['offers'])) {
+                $h .= '<p style="margin:10px 0 0;color:#43586b">After <strong>Get Freight Rates</strong>, carrier offers, pickup date, exact cost and a big <strong>Book Freight</strong> button appear here. Nothing is booked until you confirm.</p>';
+            } else {
+                $offers = $frQuote['offers'];
+                $selAmt = number_format((float)($offers[0]['total_charges'] ?? 0), 2, '.', '');
+                $h .= '<p class="jns-pl-step">Freight Step 2 — Pick a carrier, set pickup, confirm cost, Book</p>';
+                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="jns-pl-freight-book-form">';
+                $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+                $h .= '<input type="hidden" name="jns_pl_action" value="freight_book">';
+                $h .= '<input type="hidden" name="idem" value="' . bin2hex(random_bytes(16)) . '">';
+                $h .= '<input type="hidden" name="print_now" value="1">';
+                $h .= '<div class="jns-pl-rates">';
+                foreach ($offers as $i => $offer) {
+                    $amt = (float)($offer['total_charges'] ?? 0);
+                    $svc = trim((string)($offer['carrier_name'] ?? 'Freight') . ' ' . (string)($offer['service_name'] ?? 'LTL'));
+                    $h .= '<label class="jns-pl-rate"><input type="radio" name="offer_id" value="' . self::e($offer['offer_id']) . '"' .
+                        ($i === 0 ? ' checked' : '') . ' data-amount="' . number_format($amt, 2, '.', '') .
+                        '" data-service="' . self::e($svc) . '"> <span>' . self::e($svc) .
+                        (!empty($offer['transit_days']) ? ' <small>(' . (int)$offer['transit_days'] . ' transit days)</small>' : '') .
+                        (!empty($offer['estimated_delivery_date']) ? ' <small>ETA ' . self::e(substr((string)$offer['estimated_delivery_date'], 0, 10)) . '</small>' : '') .
+                        '</span><span class="jns-pl-cost">$' . number_format($amt, 2) . '</span></label>';
+                }
+                $h .= '</div>';
+                $h .= '<label>Pickup date <input type="date" name="fr_pickup_date" value="' . self::nextWeekday() . '"></label> ';
+                $h .= '<label>Ready <input type="time" name="fr_ready_time" value="' . self::e(self::setting('freight_ready_time', '09:00')) . '"></label> ';
+                $h .= '<label>Close <input type="time" name="fr_close_time" value="' . self::e(self::setting('freight_close_time', '15:00')) . '"></label> ';
+                $h .= '<div class="jns-pl-buybar">';
+                $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_freight_amount" id="jns-pl-fr-amount" value="' . $selAmt . '" readonly style="width:100px"></label>';
+                $h .= '<label><input type="checkbox" name="confirm_freight_cost" id="jns-pl-fr-confirm" value="1"> Yes, book this freight</label>';
+                $h .= '<label><input type="checkbox" name="fr_mark_shipped" value="1" checked> Mark order shipped</label>';
+                $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-fr-book-btn" disabled>Book Freight — $' . $selAmt . '</button>';
+                $h .= '</div>';
+                $h .= '<p style="margin:8px 0 0;color:#43586b">Booking dispatches the carrier and charges the freight account. BOL opens in a new tab. Print BOL + pallet labels for the driver.</p>';
+                $h .= '<script>(function(){var amt=document.getElementById("jns-pl-fr-amount"),btn=document.getElementById("jns-pl-fr-book-btn"),chk=document.getElementById("jns-pl-fr-confirm");function sync(){var r=document.querySelector("#zenx-print-labels input[name=offer_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Book Freight \u2014 $"+Number(r.dataset.amount).toFixed(2);}btn.disabled=!chk.checked;}document.querySelectorAll("#zenx-print-labels input[name=offer_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
+                $h .= '</form>';
+            }
+            $freightRows = [];
+            $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE orders_id=" . (int)$oID . " ORDER BY id DESC");
+            while (!$fr->EOF) { $freightRows[] = $fr->fields; $fr->MoveNext(); }
+            if ($freightRows) {
+                $h .= '<h4>Freight shipments for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Carrier</th><th>BOL</th><th>PRO</th><th>Pickup</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
+                foreach ($freightRows as $row) {
+                    $h .= '<tr><td>' . self::e(substr($row['created_at'], 0, 16)) . '</td><td>' . self::e($row['service']) .
+                        '</td><td>' . self::e($row['bol_number']) . '</td><td>' . self::e($row['pro_number'] ?: 'pending') .
+                        '</td><td>' . self::e($row['pickup_date']) . '</td><td>$' . number_format((float)$row['cost'], 2) .
+                        '</td><td>' . self::e($row['status']) . '</td><td>';
+                    $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
+                        '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                        '<input type="hidden" name="jns_pl_action" value="freight_reprint">' .
+                        '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
+                        '<button type="submit" class="btn btn-default btn-xs">Print BOL</button></form> ';
+                    $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
+                        '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                        '<input type="hidden" name="jns_pl_action" value="freight_refresh">' .
+                        '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
+                        '<button type="submit" class="btn btn-default btn-xs">Refresh PRO</button></form> ';
+                    if ($row['status'] !== 'cancelled') {
+                        $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline" onsubmit="return confirm(\'Cancel this freight booking with the carrier?\')">' .
+                            '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                            '<input type="hidden" name="jns_pl_action" value="freight_cancel">' .
+                            '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
+                            '<button type="submit" class="btn btn-danger btn-xs">Cancel Freight</button></form>';
+                    }
+                    $h .= '</td></tr>';
+                }
+                $h .= '</tbody></table>';
+            }
         }
 
         // Existing labels
