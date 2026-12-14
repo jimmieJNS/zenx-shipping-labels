@@ -19,6 +19,8 @@ class zcObserverJnsShippingTracking
 
     private $trackingRows = null;
     private $shown = [];
+    private $rowIndex = 0;
+    private $rowCount = 0;
 
     public function __construct()
     {
@@ -51,6 +53,8 @@ class zcObserverJnsShippingTracking
         $oID = (int)($_GET['order_id'] ?? 0);
         $this->trackingRows = $oID > 0 ? JnsPrintLabelsManager::trackingForOrder($oID) : [];
         $this->shown = [];
+        $this->rowIndex = 0;
+        $this->rowCount = isset($order->statuses) && is_array($order->statuses) ? count($order->statuses) : 0;
         $extra_headings[] = defined('JNS_TRACKING_HEADING') ? JNS_TRACKING_HEADING : 'Tracking';
     }
 
@@ -64,28 +68,41 @@ class zcObserverJnsShippingTracking
         $byNumber = [];
         foreach ($this->trackingRows as $row) $byNumber[$row['tracking']] = $row;
 
+        $this->rowIndex++;
+        // Zen Cart templates escape extra-column HTML on the first
+        // ("protected") status-history row, so markup there shows to
+        // the customer as raw code. First row gets clean plain text;
+        // later rows get the linked HTML.
+        $plain = ($this->rowIndex === 1);
         $html = '';
         // Tracking attached to this history row (Ty track_id slots).
         for ($i = 1; $i <= 5; $i++) {
             $num = trim((string)($statuses['track_id' . $i] ?? ''));
             if ($num === '' || isset($this->shown[$num])) continue;
             $row = $byNumber[$num] ?? null;
-            $html .= $this->renderRow($row, $num, $i);
+            $html .= $this->renderRow($row, $num, $i, $plain);
             $this->shown[$num] = true;
         }
-        // ShipStation labels not tied to a history row: show once,
-        // on the first history row rendered.
-        if (empty($this->shown)) {
+        // ShipStation labels not tied to a history row: show once, on
+        // the shipped/delivered row when there is one, otherwise the
+        // last history row — never the protected first row unless it
+        // is the only row.
+        $statusName = strtolower((string)($statuses['orders_status_name'] ?? ''));
+        $isShipRow = strpos($statusName, 'shipped') !== false
+            || strpos($statusName, 'delivered') !== false
+            || strpos($statusName, 'completed') !== false;
+        $isLastRow = $this->rowCount > 0 && $this->rowIndex >= $this->rowCount;
+        if ($isShipRow || $isLastRow) {
             foreach ($this->trackingRows as $row) {
                 if (isset($this->shown[$row['tracking']])) continue;
-                $html .= $this->renderRow($row, $row['tracking'], 0);
+                $html .= $this->renderRow($row, $row['tracking'], 0, $plain);
                 $this->shown[$row['tracking']] = true;
             }
         }
         $extra_data[] = $html;
     }
 
-    private function renderRow($row, $num, $slot)
+    private function renderRow($row, $num, $slot, $plain = false)
     {
         $e = static function ($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
         if ($row) {
@@ -100,6 +117,12 @@ class zcObserverJnsShippingTracking
                 ? (string)constant('CARRIER_LINK_' . $slot) . urlencode($num) : '';
             $status = '';
             $eta = '';
+        }
+        if ($plain) {
+            $text = $carrier . ': ' . $num;
+            if ($status !== '') $text .= ' — ' . $status .
+                ($eta !== '' && $status !== 'Delivered' ? ' · ETA ' . substr($eta, 0, 10) : '');
+            return $text;
         }
         $html = '<span class="zenx-tracking d-block text-center"><b>' . $e($carrier) . '</b>:&nbsp;';
         if ($url !== '') {
