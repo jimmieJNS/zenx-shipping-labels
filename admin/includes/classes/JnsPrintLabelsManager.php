@@ -281,12 +281,18 @@ class JnsPrintLabelsManager
     {
         $own = trim(self::setting('shipstation_api_key', ''));
         if ($own !== '') return $own;
-        if (defined('MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY') && MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY !== '') {
-            return MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY;
+        // zenX Shipping settings (renamed from SHIPSTATION_RATES_*;
+        // legacy key kept as fallback for unmigrated stores).
+        foreach (['MODULE_SHIPPING_ZENXSHIPPING_V2_API_KEY', 'MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY'] as $const) {
+            if (defined($const) && constant($const) !== '') {
+                return constant($const);
+            }
         }
         global $db;
         $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
-            " WHERE configuration_key='MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY' LIMIT 1");
+            " WHERE configuration_key IN ('MODULE_SHIPPING_ZENXSHIPPING_V2_API_KEY'," .
+            " 'MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY')" .
+            " ORDER BY configuration_key LIKE 'MODULE_SHIPPING_ZENXSHIPPING_%' DESC LIMIT 1");
         return $r->EOF ? '' : (string)$r->fields['configuration_value'];
     }
 
@@ -630,7 +636,9 @@ class JnsPrintLabelsManager
         if ($own !== '') return $own;
         global $db;
         $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
-            " WHERE configuration_key='MODULE_SHIPPING_SHIPSTATION_RATES_FREIGHT_PROVIDER_ACCOUNT_ID' LIMIT 1");
+            " WHERE configuration_key IN ('MODULE_SHIPPING_ZENXSHIPPING_FREIGHT_PROVIDER_ACCOUNT_ID'," .
+            " 'MODULE_SHIPPING_SHIPSTATION_RATES_FREIGHT_PROVIDER_ACCOUNT_ID')" .
+            " ORDER BY configuration_key LIKE 'MODULE_SHIPPING_ZENXSHIPPING_%' DESC LIMIT 1");
         if (!$r->EOF && trim((string)$r->fields['configuration_value']) !== '') {
             return trim((string)$r->fields['configuration_value']);
         }
