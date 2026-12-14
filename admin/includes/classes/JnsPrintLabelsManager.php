@@ -1,0 +1,1026 @@
+<?php
+/**
+ * zenX Shipping Labels manager.
+ * Buy & print ShipStation API v2 parcel labels from admin Orders > Edit.
+ * Quote first, confirm cost, then buy. Demo mode = mock, no API call.
+ * @license GNU General Public License v2.0
+ */
+class JnsPrintLabelsManager
+{
+    const API_BASE = 'https://api.shipstation.com';
+
+    private static function table($name)
+    {
+        return (defined('DB_PREFIX') ? DB_PREFIX : '') . $name;
+    }
+    private static $schemaChecked = null;
+    public static function schemaExists()
+    {
+        global $db;
+        if (self::$schemaChecked !== null) return self::$schemaChecked;
+        $r = $db->Execute("SHOW TABLES LIKE '" . zen_db_input(self::table('zenx_labels_settings')) . "'");
+        self::$schemaChecked = !$r->EOF;
+        return self::$schemaChecked;
+    }
+
+    public static function ensureSchema()
+    {
+        global $db;
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_labels') . " (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            orders_id INT NOT NULL,
+            label_id VARCHAR(64) NOT NULL DEFAULT '',
+            shipment_id VARCHAR(64) NOT NULL DEFAULT '',
+            carrier VARCHAR(64) NOT NULL DEFAULT '',
+            service VARCHAR(128) NOT NULL DEFAULT '',
+            tracking_number VARCHAR(128) NOT NULL DEFAULT '',
+            cost DECIMAL(10,2) NOT NULL DEFAULT 0,
+            currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+            status VARCHAR(32) NOT NULL DEFAULT 'purchased',
+            label_pdf LONGTEXT NULL,
+            idempotency_key VARCHAR(64) NOT NULL,
+            admin_id INT NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            voided_at DATETIME NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uniq_idem (idempotency_key),
+            KEY idx_order (orders_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_labels_audit') . " (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            orders_id INT NOT NULL DEFAULT 0,
+            label_row_id INT NOT NULL DEFAULT 0,
+            admin_id INT NOT NULL DEFAULT 0,
+            admin_name VARCHAR(128) NOT NULL DEFAULT '',
+            action VARCHAR(64) NOT NULL DEFAULT '',
+            detail VARCHAR(512) NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL,
+            PRIMARY KEY (id), KEY idx_order (orders_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_labels_funds') . " (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            orders_id INT NOT NULL DEFAULT 0,
+            carrier_id VARCHAR(128) NOT NULL DEFAULT '',
+            carrier_name VARCHAR(128) NOT NULL DEFAULT '',
+            amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+            balance_after DECIMAL(10,2) NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'pending',
+            error VARCHAR(512) NOT NULL DEFAULT '',
+            idempotency_key VARCHAR(64) NOT NULL,
+            admin_id INT NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NULL,
+            PRIMARY KEY (id), UNIQUE KEY uniq_funds_idem (idempotency_key), KEY idx_funds_order (orders_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::table('zenx_labels_settings') . " (
+            setting_key VARCHAR(64) NOT NULL,
+            setting_value TEXT NULL,
+            PRIMARY KEY (setting_key)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+    }
+
+    public static function setting($key, $default = '')
+    {
+        global $db;
+        if (!self::schemaExists()) return $default;
+        $r = $db->Execute("SELECT setting_value FROM " . self::table('zenx_labels_settings') . " WHERE setting_key='" . zen_db_input($key) . "' LIMIT 1");
+        return (!$r->EOF) ? (string)$r->fields['setting_value'] : $default;
+    }
+    public static function setSetting($key, $value)
+    {
+        global $db;
+        if (!self::schemaExists()) return;
+        $db->Execute("INSERT INTO " . self::table('zenx_labels_settings') . " (setting_key, setting_value) VALUES ('" .
+            zen_db_input($key) . "','" . zen_db_input($value) . "') ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)");
+    }
+    public static function demoMode() { return self::setting('demo_mode', '0') === '1'; }
+
+    private static function adminProfile()
+    {
+        global $db;
+        $id = (int)($_SESSION['admin_id'] ?? 0);
+        if ($id <= 0) return 0;
+        $r = $db->Execute("SELECT admin_profile FROM " . TABLE_ADMIN . " WHERE admin_id=" . $id . " LIMIT 1");
+        return $r->EOF ? 0 : (int)$r->fields['admin_profile'];
+    }
+    public static function allowed()
+    {
+        $profiles = array_filter(array_map('intval', explode(',', self::setting('allowed_profiles', '1'))));
+        $profile = self::adminProfile();
+        return $profile === 1 || in_array($profile, $profiles, true);
+    }
+    private static function adminName()
+    {
+        global $db;
+        $id = (int)($_SESSION['admin_id'] ?? 0);
+        $r = $db->Execute("SELECT admin_name FROM " . TABLE_ADMIN . " WHERE admin_id=" . $id . " LIMIT 1");
+        return $r->EOF ? '' : (string)$r->fields['admin_name'];
+    }
+    private static function audit($oID, $rowId, $action, $detail)
+    {
+        global $db;
+        $db->Execute("INSERT INTO " . self::table('zenx_labels_audit') . " (orders_id,label_row_id,admin_id,admin_name,action,detail,created_at) VALUES (" .
+            (int)$oID . "," . (int)$rowId . "," . (int)($_SESSION['admin_id'] ?? 0) . ",'" .
+            zen_db_input(self::adminName()) . "','" . zen_db_input($action) . "','" .
+            zen_db_input(substr($detail, 0, 512)) . "',NOW())");
+    }
+    public static function recentAudit($limit = 50)
+    {
+        global $db; if (!self::schemaExists()) return []; $rows = [];
+        $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels_audit') . " ORDER BY id DESC LIMIT " . (int)$limit);
+        while (!$r->EOF) { $rows[] = $r->fields; $r->MoveNext(); }
+        return $rows;
+    }
+    private static function e($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+
+    private static function apiKey()
+    {
+        $own = trim(self::setting('shipstation_api_key', ''));
+        if ($own !== '') return $own;
+        if (defined('MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY') && MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY !== '') {
+            return MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY;
+        }
+        global $db;
+        $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
+            " WHERE configuration_key='MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY' LIMIT 1");
+        return $r->EOF ? '' : (string)$r->fields['configuration_value'];
+    }
+
+    private static function api($method, $path, $payload = null)
+    {
+        $key = self::apiKey();
+        if ($key === '') return ['ok' => false, 'error' => 'ShipStation v2 API key not configured (Tools > Shipping Labels, or zenX Shipping settings).'];
+        $ch = curl_init(self::API_BASE . $path);
+        $headers = ['api-key: ' . $key, 'Content-Type: application/json', 'Accept: application/json'];
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
+            CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers,
+        ]);
+        if ($payload !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+        $body = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($body === false) return ['ok' => false, 'error' => 'ShipStation connection error: ' . $err];
+        $data = json_decode($body, true);
+        if ($code < 200 || $code >= 300) {
+            $msg = '';
+            if (is_array($data) && !empty($data['errors']) && is_array($data['errors'])) {
+                $parts = [];
+                foreach ($data['errors'] as $e) {
+                    if (!empty($e['message'])) $parts[] = $e['message'];
+                }
+                $msg = implode(' ', $parts);
+            }
+            if ($msg === '') $msg = is_array($data) ? ($data['message'] ?? json_encode($data)) : substr($body, 0, 300);
+            return ['ok' => false, 'error' => 'ShipStation HTTP ' . $code . ': ' . $msg, 'data' => $data];
+        }
+        return ['ok' => true, 'data' => $data];
+    }
+
+    /**
+     * ShipStation Balance from GET /v2/carriers.
+     * Funded carriers (requires_funded_amount=true) share/report a wallet
+     * balance; own-account carriers report balance 0 and bill directly.
+     * Cached in session 60s. Demo mode never calls the API.
+     */
+    public static function balanceInfo($force = false)
+    {
+        if (self::demoMode()) {
+            $bal = isset($_SESSION['jns_pl_demo_balance']) ? (float)$_SESSION['jns_pl_demo_balance'] : 24.99;
+            return ['ok' => true, 'demo' => true, 'balance' => $bal, 'currency' => 'USD',
+                'carriers' => [
+                    ['carrier_id' => 'demo-usps', 'name' => 'USPS (DEMO)', 'code' => 'usps',
+                     'requires_funded' => true, 'balance' => $bal, 'primary' => true],
+                    ['carrier_id' => 'demo-ups', 'name' => 'UPS (DEMO)', 'code' => 'ups',
+                     'requires_funded' => true, 'balance' => $bal, 'primary' => false],
+                ], 'error' => ''];
+        }
+        if (!$force && !empty($_SESSION['jns_pl_balance_cache']) &&
+            time() - (int)($_SESSION['jns_pl_balance_cache']['time'] ?? 0) < 60) {
+            return $_SESSION['jns_pl_balance_cache']['info'];
+        }
+        $res = self::api('GET', '/v2/carriers');
+        if (!$res['ok']) {
+            return ['ok' => false, 'demo' => false, 'balance' => null, 'currency' => 'USD',
+                'carriers' => [], 'error' => $res['error']];
+        }
+        $carriers = []; $fundedBalances = [];
+        foreach (($res['data']['carriers'] ?? []) as $c) {
+            if (!empty($c['disabled_by_billing_plan'])) continue;
+            $bal = $c['balance'] ?? null;
+            if (is_array($bal)) $bal = $bal['amount'] ?? null;
+            $row = [
+                'carrier_id' => (string)($c['carrier_id'] ?? ''),
+                'name' => (string)($c['friendly_name'] ?? $c['nickname'] ?? $c['carrier_code'] ?? 'Carrier'),
+                'code' => (string)($c['carrier_code'] ?? $c['code'] ?? ''),
+                'requires_funded' => !empty($c['requires_funded_amount']),
+                'balance' => $bal === null ? null : (float)$bal,
+                'primary' => !empty($c['primary']),
+            ];
+            if ($row['carrier_id'] === '') continue;
+            $carriers[] = $row;
+            if ($row['requires_funded'] && $row['balance'] !== null) $fundedBalances[] = $row['balance'];
+        }
+        // Funded ShipStation carriers report the shared wallet balance.
+        $balance = $fundedBalances ? max($fundedBalances) : null;
+        $info = ['ok' => true, 'demo' => false, 'balance' => $balance, 'currency' => 'USD',
+            'carriers' => $carriers, 'error' => ''];
+        $_SESSION['jns_pl_balance_cache'] = ['time' => time(), 'info' => $info];
+        return $info;
+    }
+    private static function carrierBalance($info, $carrierId)
+    {
+        foreach (($info['carriers'] ?? []) as $c) {
+            if ((string)$c['carrier_id'] === (string)$carrierId) return $c;
+        }
+        return null;
+    }
+    /** PO Box detection (UPS does not deliver to PO Boxes). */
+    public static function isPoBox($address)
+    {
+        $text = is_array($address)
+            ? implode(' ', [($address['address_line1'] ?? ''), ($address['address_line2'] ?? ''),
+                            ($address['delivery_street_address'] ?? ''), ($address['delivery_suburb'] ?? '')])
+            : (string)$address;
+        return (bool)preg_match('/\b(?:p\.?\s*o\.?\s*box|post\s+office\s+box)\b/i', $text);
+    }
+    /** Remove UPS rates for PO Box ship-to. Returns [rates, removedCount]. */
+    public static function filterPoBoxRates($rates, $shipTo)
+    {
+        if (!self::isPoBox($shipTo)) return [$rates, 0];
+        $kept = []; $removed = 0;
+        foreach ($rates as $rate) {
+            $code = strtolower((string)($rate['carrier_code'] ?? ''));
+            $svc = strtolower((string)($rate['service_type'] ?? $rate['service_code'] ?? ''));
+            if (strpos($code, 'ups') === 0 || preg_match('/^ups\b/', $svc) ||
+                strpos((string)($rate['service_code'] ?? ''), 'ups_') === 0) {
+                $removed++; continue;
+            }
+            $kept[] = $rate;
+        }
+        return [$kept, $removed];
+    }
+    public static function fundsUrl()
+    {
+        return self::setting('shipstation_funds_url', 'https://ship11.shipstation.com/settings/payments-subscription');
+    }
+
+    /** ShipStation requires 2-char state for US; orders often store "Washington". */
+    private static function normalizeState($state, $countryCode)
+    {
+        $state = trim((string)$state);
+        if (strtoupper((string)$countryCode) !== 'US' || strlen($state) <= 2) {
+            return strtoupper($state);
+        }
+        global $db;
+        if (defined('TABLE_ZONES')) {
+            $r = $db->Execute("SELECT zone_code FROM " . TABLE_ZONES .
+                " WHERE zone_name='" . zen_db_input($state) . "' LIMIT 1");
+            if (!$r->EOF && trim((string)$r->fields['zone_code']) !== '') {
+                return strtoupper(trim((string)$r->fields['zone_code']));
+            }
+        }
+        $map = ['alabama'=>'AL','alaska'=>'AK','arizona'=>'AZ','arkansas'=>'AR','california'=>'CA',
+            'colorado'=>'CO','connecticut'=>'CT','delaware'=>'DE','district of columbia'=>'DC',
+            'florida'=>'FL','georgia'=>'GA','hawaii'=>'HI','idaho'=>'ID','illinois'=>'IL',
+            'indiana'=>'IN','iowa'=>'IA','kansas'=>'KS','kentucky'=>'KY','louisiana'=>'LA',
+            'maine'=>'ME','maryland'=>'MD','massachusetts'=>'MA','michigan'=>'MI','minnesota'=>'MN',
+            'mississippi'=>'MS','missouri'=>'MO','montana'=>'MT','nebraska'=>'NE','nevada'=>'NV',
+            'new hampshire'=>'NH','new jersey'=>'NJ','new mexico'=>'NM','new york'=>'NY',
+            'north carolina'=>'NC','north dakota'=>'ND','ohio'=>'OH','oklahoma'=>'OK','oregon'=>'OR',
+            'pennsylvania'=>'PA','rhode island'=>'RI','south carolina'=>'SC','south dakota'=>'SD',
+            'tennessee'=>'TN','texas'=>'TX','utah'=>'UT','vermont'=>'VT','virginia'=>'VA',
+            'washington'=>'WA','west virginia'=>'WV','wisconsin'=>'WI','wyoming'=>'WY',
+            'puerto rico'=>'PR','guam'=>'GU','virgin islands'=>'VI'];
+        return $map[strtolower($state)] ?? strtoupper(substr($state, 0, 2));
+    }
+
+    /** Connected parcel carrier_ids for rate_options (required by /v2/rates). */
+    private static function carrierIds($countryCode)
+    {
+        $res = self::api('GET', '/v2/carriers');
+        if (!$res['ok']) return ['ok' => false, 'error' => $res['error'], 'ids' => []];
+        $ids = [];
+        foreach (($res['data']['carriers'] ?? []) as $carrier) {
+            if (!empty($carrier['disabled_by_billing_plan'])) continue;
+            if (isset($carrier['send_rates']) && $carrier['send_rates'] === false) continue;
+            $code = strtolower((string)($carrier['carrier_code'] ?? $carrier['code'] ?? ''));
+            if ($code === '' && !empty($carrier['friendly_name'])) {
+                $name = strtolower((string)$carrier['friendly_name']);
+                $code = strpos($name, 'ups') !== false ? 'ups'
+                    : (strpos($name, 'fedex') !== false ? 'fedex'
+                    : ((strpos($name, 'usps') !== false || strpos($name, 'stamps') !== false) ? 'usps' : ''));
+            }
+            // Parcel carriers only; DHL Express is international-only in ShipStation.
+            if (!preg_match('/^(ups|fedex|usps|stamps_com)/', $code)) {
+                if (!(strtoupper((string)$countryCode) !== 'US' && strpos($code, 'dhl') === 0)) continue;
+            }
+            if (!empty($carrier['carrier_id'])) $ids[] = (string)$carrier['carrier_id'];
+        }
+        return ['ok' => $ids !== [], 'error' => $ids === [] ? 'No connected parcel carriers found in ShipStation.' : '', 'ids' => $ids];
+    }
+
+    public static function orderData($oID)
+    {
+        global $db;
+        $r = $db->Execute("SELECT * FROM " . TABLE_ORDERS . " WHERE orders_id=" . (int)$oID . " LIMIT 1");
+        if ($r->EOF) return null;
+        $o = $r->fields;
+        $weight = 0; $dims = [0, 0, 0];
+        $hasDims = false;
+        $cols = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE 'products_length'");
+        if (!$cols->EOF) $hasDims = true;
+        $sql = "SELECT op.products_quantity, p.products_weight" .
+            ($hasDims ? ", p.products_length, p.products_width, p.products_height" : "") .
+            " FROM " . TABLE_ORDERS_PRODUCTS . " op LEFT JOIN " . TABLE_PRODUCTS .
+            " p ON p.products_id=op.products_id WHERE op.orders_id=" . (int)$oID;
+        $pr = $db->Execute($sql);
+        while (!$pr->EOF) {
+            $weight += (float)($pr->fields['products_weight'] ?? 0) * (float)$pr->fields['products_quantity'];
+            if ($hasDims) {
+                $dims[0] = max($dims[0], (float)($pr->fields['products_length'] ?? 0));
+                $dims[1] = max($dims[1], (float)($pr->fields['products_width'] ?? 0));
+                $dims[2] = max($dims[2], (float)($pr->fields['products_height'] ?? 0));
+            }
+            $pr->MoveNext();
+        }
+        $shipMethod = '';
+        $tr = $db->Execute("SELECT title FROM " . TABLE_ORDERS_TOTAL . " WHERE orders_id=" . (int)$oID . " AND class='ot_shipping' LIMIT 1");
+        if (!$tr->EOF) $shipMethod = (string)$tr->fields['title'];
+        if ($shipMethod === '') $shipMethod = (string)($o['shipping_method'] ?? '');
+
+        // Package prefill priority: saved order packages > shipping_package >
+        // package text in chosen shipping method (e.g. "1 Package: Warehouse Box 4x4x4")
+        // > product dims. Weight: order_weight > product weight total.
+        $pkgCount = 1; $pkgLabel = ''; $pkgDims = null; $pkgWeightEach = null;
+        $tbl = $db->Execute("SHOW TABLES LIKE '" . zen_db_input(self::table('advshipper_order_packages')) . "'");
+        if (!$tbl->EOF) {
+            $pk = $db->Execute("SELECT * FROM " . self::table('advshipper_order_packages') . " WHERE orders_id=" . (int)$oID . " ORDER BY package_num");
+            $rows = [];
+            while (!$pk->EOF) { $rows[] = $pk->fields; $pk->MoveNext(); }
+            if ($rows) {
+                $pkgCount = count($rows);
+                $pkgDims = [(float)$rows[0]['length'], (float)$rows[0]['width'], (float)$rows[0]['height']];
+                $pkgWeightEach = (float)$rows[0]['weight'];
+                $pkgLabel = trim((string)($rows[0]['box_name'] ?? ''));
+            }
+        }
+        $parseText = trim((string)($o['shipping_package'] ?? '')) . ' ' . strip_tags($shipMethod);
+        if ($pkgDims === null && preg_match('/(\d+)\s*(?:packages?|pallets?)\s*[:\-]?\s*([^\(\n]*?)\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/i', $parseText, $m)) {
+            $pkgCount = max(1, (int)$m[1]);
+            $pkgLabel = trim($m[2]);
+            $pkgDims = [(float)$m[3], (float)$m[4], (float)$m[5]];
+        } elseif ($pkgDims === null && preg_match('/(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/', $parseText, $m)) {
+            $pkgDims = [(float)$m[1], (float)$m[2], (float)$m[3]];
+        }
+        if ($pkgDims === null || $pkgDims[0] <= 0 || $pkgDims[1] <= 0 || $pkgDims[2] <= 0) {
+            $pkgDims = ($dims[0] > 0 && $dims[1] > 0 && $dims[2] > 0) ? $dims : [12, 12, 12];
+        }
+        $totalWeight = (float)($o['order_weight'] ?? 0);
+        if ($totalWeight <= 0) $totalWeight = $weight;
+        if ($pkgWeightEach === null || $pkgWeightEach <= 0) {
+            $pkgWeightEach = $totalWeight > 0 ? $totalWeight / max(1, $pkgCount) : 1;
+        }
+        return ['order' => $o, 'weight' => round($pkgWeightEach, 2), 'dims' => $pkgDims,
+                'ship_method' => $shipMethod, 'pkg_count' => $pkgCount, 'pkg_label' => $pkgLabel];
+    }
+
+    private static function shipTo($o)
+    {
+        $country = trim((string)($o['delivery_country'] ?? ''));
+        $code = 'US';
+        if (strlen($country) === 2) $code = strtoupper($country);
+        elseif ($country !== '' && strcasecmp($country, 'United States') !== 0) {
+            global $db;
+            $r = $db->Execute("SELECT countries_iso_code_2 FROM " . TABLE_COUNTRIES .
+                " WHERE countries_name='" . zen_db_input($country) . "' LIMIT 1");
+            if (!$r->EOF) $code = $r->fields['countries_iso_code_2'];
+        }
+        return [
+            'name' => trim(($o['delivery_name'] ?? '') ?: ($o['customers_name'] ?? '')),
+            'company_name' => (string)($o['delivery_company'] ?? ''),
+            'phone' => (string)($o['customers_telephone'] ?? ''),
+            'email' => (string)($o['customers_email_address'] ?? ''),
+            'address_line1' => (string)($o['delivery_street_address'] ?? ''),
+            'address_line2' => (string)($o['delivery_suburb'] ?? ''),
+            'city_locality' => (string)($o['delivery_city'] ?? ''),
+            'state_province' => self::normalizeState($o['delivery_state'] ?? '', $code),
+            'postal_code' => (string)($o['delivery_postcode'] ?? ''),
+            'country_code' => $code,
+            'address_residential_indicator' => 'unknown',
+        ];
+    }
+    private static function shipFrom()
+    {
+        $addr = defined('STORE_NAME_ADDRESS') ? STORE_NAME_ADDRESS : '';
+        $lines = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n|<br\s*\/?>/i', $addr))));
+        return [
+            'name' => self::setting('ship_from_name', defined('STORE_NAME') ? STORE_NAME : ''),
+            'phone' => self::setting('ship_from_phone', ''),
+            'address_line1' => self::setting('ship_from_street', $lines[1] ?? ''),
+            'city_locality' => self::setting('ship_from_city', ''),
+            'state_province' => self::normalizeState(self::setting('ship_from_state', ''), self::setting('ship_from_country', 'US')),
+            'postal_code' => self::setting('ship_from_postcode', ''),
+            'country_code' => self::setting('ship_from_country', 'US'),
+            'address_residential_indicator' => 'no',
+        ];
+    }
+    private static function packagesFromPost()
+    {
+        $count = max(1, min(20, (int)($_POST['pkg_count'] ?? 1)));
+        $w = max(0.01, (float)($_POST['pkg_weight'] ?? 1));
+        $l = max(1, (float)($_POST['pkg_length'] ?? 12));
+        $wd = max(1, (float)($_POST['pkg_width'] ?? 12));
+        $h = max(1, (float)($_POST['pkg_height'] ?? 12));
+        $pkgs = [];
+        for ($i = 0; $i < $count; $i++) {
+            $pkgs[] = [
+                'weight' => ['value' => $w, 'unit' => 'pound'],
+                'dimensions' => ['unit' => 'inch', 'length' => $l, 'width' => $wd, 'height' => $h],
+            ];
+        }
+        return $pkgs;
+    }
+
+    /** Returns ['ok'=>bool,'message'=>str] or null. Streams PDF for reprint/buy-print. */
+    public static function handlePost($oID)
+    {
+        if (!self::schemaExists()) return ['ok' => false, 'message' => 'Shipping Labels: plugin not installed (tables missing). Install via Plugin Manager.'];
+        if (!self::allowed()) return ['ok' => false, 'message' => 'Shipping Labels: your admin profile is not allowed.'];
+        if (!isset($_POST['securityToken']) || !hash_equals((string)($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
+            return ['ok' => false, 'message' => 'Shipping Labels: security token mismatch, try again.'];
+        }
+        $action = (string)($_POST['jns_pl_action'] ?? '');
+        $data = self::orderData($oID);
+        if (!$data) return ['ok' => false, 'message' => 'Shipping Labels: order not found.'];
+
+        if ($action === 'add_funds') {
+            global $db;
+            $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
+            if ($idem === '') return ['ok' => false, 'message' => 'Add Funds: missing idempotency key.'];
+            $existing = $db->Execute("SELECT * FROM " . self::table('zenx_labels_funds') . " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+            if (!$existing->EOF) {
+                return ['ok' => $existing->fields['status'] === 'succeeded',
+                    'message' => 'Add Funds: this request was already submitted (' . $existing->fields['status'] .
+                    ', $' . number_format((float)$existing->fields['amount'], 2) . '). It was not charged again.'];
+            }
+            $amount = round((float)($_POST['funds_amount'] ?? 0), 2);
+            if ($amount < 10 || $amount > 500) {
+                return ['ok' => false, 'message' => 'Add Funds: amount must be between $10.00 and $500.00.'];
+            }
+            if (empty($_POST['confirm_funds']) || abs((float)($_POST['confirm_funds_amount'] ?? -1) - $amount) > 0.005) {
+                return ['ok' => false, 'message' => 'Add Funds: tick the confirmation for the exact amount $' . number_format($amount, 2) . ' first.'];
+            }
+            $info = self::balanceInfo(true);
+            if (!$info['ok']) return ['ok' => false, 'message' => 'Add Funds: could not read ShipStation carriers: ' . $info['error']];
+            $carrierId = (string)($_POST['funds_carrier_id'] ?? '');
+            $carrier = self::carrierBalance($info, $carrierId);
+            if (!$carrier || empty($carrier['requires_funded'])) {
+                // Default to the first funded carrier (shared ShipStation Balance).
+                foreach ($info['carriers'] as $c) if (!empty($c['requires_funded'])) { $carrier = $c; break; }
+            }
+            if (!$carrier) return ['ok' => false, 'message' => 'Add Funds: no funded ShipStation carrier found. Add funds in ShipStation: ' . self::fundsUrl()];
+            $carrierId = (string)$carrier['carrier_id'];
+            // Record pending BEFORE the live charge so a double-submit/retry
+            // with the same key can never charge twice.
+            $db->Execute("INSERT INTO " . self::table('zenx_labels_funds') . " (orders_id,carrier_id,carrier_name,amount,status,idempotency_key,admin_id,created_at) VALUES (" .
+                (int)$oID . ",'" . zen_db_input($carrierId) . "','" . zen_db_input((string)$carrier['name']) . "'," .
+                number_format($amount, 2, '.', '') . ",'pending','" . zen_db_input($idem) . "'," .
+                (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+            $fundRow = (int)$db->Insert_ID();
+            if (self::demoMode()) {
+                $newBal = (float)($info['balance'] ?? 0) + $amount;
+                $_SESSION['jns_pl_demo_balance'] = $newBal;
+                $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='succeeded', balance_after=" .
+                    number_format($newBal, 2, '.', '') . ", updated_at=NOW() WHERE id=" . $fundRow);
+                self::audit($oID, 0, 'add_funds', '$' . number_format($amount, 2) . ' to ' . $carrier['name'] .
+                    ' balance $' . number_format($newBal, 2) . ' (demo, no charge)');
+                return ['ok' => true, 'message' => 'DEMO Add Funds: $' . number_format($amount, 2) .
+                    ' added (no real charge). Demo balance $' . number_format($newBal, 2) . '.'];
+            }
+            $res = self::api('PUT', '/v2/carriers/' . urlencode($carrierId) . '/add_funds',
+                ['currency' => 'usd', 'amount' => $amount]);
+            if (!$res['ok']) {
+                $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='failed', error='" .
+                    zen_db_input(substr($res['error'], 0, 512)) . "', updated_at=NOW() WHERE id=" . $fundRow);
+                self::audit($oID, 0, 'add_funds_failed', '$' . number_format($amount, 2) . ' ' . $carrier['name'] . ': ' . $res['error']);
+                unset($_SESSION['jns_pl_balance_cache']);
+                return ['ok' => false, 'message' => 'Add Funds failed: ' . $res['error'] .
+                    ' Note: ShipStation must enable the add_funds API endpoint for your account (support request). ' .
+                    'You can add funds directly in ShipStation Payments & Subscription: ' . self::fundsUrl()];
+            }
+            $newBal = $res['data']['balance']['amount'] ?? null;
+            if ($newBal === null && isset($res['data']['balance']) && is_numeric($res['data']['balance'])) $newBal = $res['data']['balance'];
+            $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='succeeded'" .
+                ($newBal !== null ? ", balance_after=" . number_format((float)$newBal, 2, '.', '') : '') .
+                ", updated_at=NOW() WHERE id=" . $fundRow);
+            unset($_SESSION['jns_pl_balance_cache']);
+            self::audit($oID, 0, 'add_funds', '$' . number_format($amount, 2) . ' to ' . $carrier['name'] .
+                ($newBal !== null ? ' balance $' . number_format((float)$newBal, 2) : ''));
+            return ['ok' => true, 'message' => 'Added $' . number_format($amount, 2) . ' to ShipStation Balance' .
+                ($newBal !== null ? '. New balance $' . number_format((float)$newBal, 2) . '.' : '.') .
+                ' Record it in Zen Books as a ShipStation/Stamps.com postage withdrawal.'];
+        }
+
+        if ($action === 'quote') {
+            $pkgs = self::packagesFromPost();
+            $shipment = ['validate_address' => 'no_validation',
+                'ship_to' => self::shipTo($data['order']), 'ship_from' => self::shipFrom(), 'packages' => $pkgs];
+            $quoteErrors = [];
+            if (self::demoMode()) {
+                $rates = [
+                    ['rate_id' => 'demo-ups-ground', 'carrier_id' => 'demo-ups', 'service_code' => 'ups_ground',
+                     'service_type' => 'UPS Ground (DEMO)', 'shipping_amount' => ['amount' => 12.34, 'currency' => 'USD'], 'delivery_days' => 3],
+                    ['rate_id' => 'demo-usps-ga', 'carrier_id' => 'demo-usps', 'service_code' => 'usps_ground_advantage',
+                     'service_type' => 'USPS Ground Advantage (DEMO)', 'shipping_amount' => ['amount' => 8.56, 'currency' => 'USD'], 'delivery_days' => 4],
+                ];
+            } else {
+                $carriers = self::carrierIds($shipment['ship_to']['country_code']);
+                if (!$carriers['ok']) {
+                    self::audit($oID, 0, 'quote_failed', $carriers['error']);
+                    return ['ok' => false, 'message' => 'Shipping Labels quote failed: ' . $carriers['error']];
+                }
+                $res = self::api('POST', '/v2/rates', [
+                    'rate_options' => ['carrier_ids' => $carriers['ids']],
+                    'shipment' => $shipment,
+                ]);
+                if (!$res['ok']) {
+                    self::audit($oID, 0, 'quote_failed', $res['error']);
+                    return ['ok' => false, 'message' => 'Shipping Labels quote failed: ' . $res['error']];
+                }
+                $rates = $res['data']['rate_response']['rates'] ?? ($res['data']['rates'] ?? []);
+                foreach (($res['data']['rate_response']['errors'] ?? []) as $e) {
+                    if (!empty($e['message'])) $quoteErrors[] = $e['message'];
+                }
+                // Total cost = shipping + surcharges; dedupe same service, cheapest wins.
+                $byService = [];
+                foreach ($rates as $rate) {
+                    if (($rate['service_code'] ?? '') === 'usps_media_mail') continue;
+                    $total = 0.0;
+                    foreach (['shipping_amount', 'insurance_amount', 'confirmation_amount', 'other_amount'] as $k) {
+                        $total += (float)($rate[$k]['amount'] ?? 0);
+                    }
+                    if ($total <= 0 || empty($rate['rate_id'])) continue;
+                    $rate['shipping_amount'] = ['amount' => round($total, 2), 'currency' => 'USD'];
+                    $key = preg_replace('/_walleted$/', '', strtolower((string)($rate['carrier_code'] ?? $rate['carrier_id'] ?? ''))) . '|' .
+                        strtolower((string)($rate['service_code'] ?? $rate['service_type'] ?? ''));
+                    if (!isset($byService[$key]) ||
+                        $total < (float)$byService[$key]['shipping_amount']['amount']) {
+                        $byService[$key] = $rate;
+                    }
+                }
+                $rates = array_values($byService);
+                usort($rates, static function ($a, $b) {
+                    return (float)$a['shipping_amount']['amount'] <=> (float)$b['shipping_amount']['amount'];
+                });
+                if (!$rates) {
+                    $why = $quoteErrors ? ' ' . implode(' ', array_slice($quoteErrors, 0, 2)) : '';
+                    self::audit($oID, 0, 'quote_failed', 'no rates.' . $why);
+                    return ['ok' => false, 'message' => 'Shipping Labels: no rates returned.' . $why];
+                }
+            }
+            list($rates, $poRemoved) = self::filterPoBoxRates($rates, $shipment['ship_to']);
+            if ($poRemoved > 0) {
+                $quoteErrors[] = 'UPS rates hidden: UPS does not deliver to PO Boxes. Use FedEx or USPS.';
+            }
+            if (!$rates) {
+                return ['ok' => false, 'message' => 'Shipping Labels: no rates left after removing UPS for this PO Box address.'];
+            }
+            $balInfo = self::balanceInfo(true);
+            foreach ($rates as &$rate) {
+                $cb = self::carrierBalance($balInfo, (string)($rate['carrier_id'] ?? ''));
+                $rate['_requires_funded'] = $cb ? !empty($cb['requires_funded']) : null;
+                $rate['_balance'] = $cb['balance'] ?? ($balInfo['balance'] ?? null);
+            }
+            unset($rate);
+            $_SESSION['jns_pl_quote_' . $oID] = ['shipment' => $shipment, 'rates' => $rates,
+                'errors' => array_values(array_unique($quoteErrors)), 'time' => time()];
+            self::audit($oID, 0, 'quote', count($rates) . ' rates' . (self::demoMode() ? ' (demo)' : ''));
+            return ['ok' => true, 'message' => 'Shipping Labels: ' . count($rates) . ' rate(s) quoted. Pick one, confirm cost, then Buy & Print.'];
+        }
+
+        if ($action === 'buy') {
+            $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
+            if ($idem === '') return ['ok' => false, 'message' => 'Shipping Labels: missing idempotency key.'];
+            global $db;
+            $existing = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+            if (!$existing->EOF) {
+                return ['ok' => true, 'message' => 'Shipping Labels: label already purchased (tracking ' .
+                    $existing->fields['tracking_number'] . '). Use Reprint.'];
+            }
+            $quote = $_SESSION['jns_pl_quote_' . $oID] ?? null;
+            if (!$quote || time() - (int)$quote['time'] > 1800) {
+                return ['ok' => false, 'message' => 'Shipping Labels: quote expired. Get rates again before buying.'];
+            }
+            $rateId = (string)($_POST['rate_id'] ?? '');
+            $rate = null;
+            foreach ($quote['rates'] as $r) if ((string)($r['rate_id'] ?? '') === $rateId) $rate = $r;
+            if (!$rate) return ['ok' => false, 'message' => 'Shipping Labels: pick a quoted rate first.'];
+            $cost = (float)($rate['shipping_amount']['amount'] ?? 0);
+            if (empty($_POST['confirm_cost']) || abs((float)($_POST['confirm_amount'] ?? -1) - $cost) > 0.005) {
+                return ['ok' => false, 'message' => 'Shipping Labels: confirm the exact cost $' . number_format($cost, 2) . ' before buying.'];
+            }
+            if (self::isPoBox($quote['shipment']['ship_to'] ?? [])) {
+                list(, $poRemovedBuy) = self::filterPoBoxRates([$rate], $quote['shipment']['ship_to']);
+                if ($poRemovedBuy > 0) {
+                    return ['ok' => false, 'message' => 'This is a PO Box address and UPS does not deliver to PO Boxes. Get rates again and pick FedEx or USPS. No label was purchased.'];
+                }
+            }
+            // Low-balance guard: funded carriers need wallet balance >= cost.
+            $balInfo = self::balanceInfo(true);
+            $cb = self::carrierBalance($balInfo, (string)($rate['carrier_id'] ?? ''));
+            if ($cb && !empty($cb['requires_funded']) && $cb['balance'] !== null && (float)$cb['balance'] < $cost) {
+                self::audit($oID, 0, 'buy_blocked_low_balance', $rate['service_type'] . ' $' .
+                    number_format($cost, 2) . ' balance $' . number_format((float)$cb['balance'], 2));
+                return ['ok' => false, 'message' => 'ShipStation Balance $' . number_format((float)$cb['balance'], 2) .
+                    ' is below this label cost $' . number_format($cost, 2) . '. Add funds in the Print Label panel, then buy again. No label was purchased.'];
+            }
+            $shipment = $quote['shipment'];
+            $shipment['carrier_id'] = $rate['carrier_id'];
+            $shipment['service_code'] = $rate['service_code'];
+            $shipment['validate_address'] = 'no_validation';
+
+            if (self::demoMode()) {
+                $labelId = 'demo-' . substr(md5($idem), 0, 12);
+                $tracking = 'DEMO' . strtoupper(substr(md5($idem . 't'), 0, 10));
+                $pdf = self::demoPdf($oID, $rate['service_type'], $tracking);
+                $shipmentId = 'demo-shipment';
+            } else {
+                $res = self::api('POST', '/v2/labels', [
+                    'shipment' => $shipment,
+                    'label_format' => self::setting('label_format', 'pdf'),
+                    'label_layout' => self::setting('label_layout', '4x6'),
+                ]);
+                if (!$res['ok']) return ['ok' => false, 'message' => 'Shipping Labels buy failed: ' . $res['error']];
+                $d = $res['data'];
+                $labelId = (string)($d['label_id'] ?? '');
+                $shipmentId = (string)($d['shipment_id'] ?? '');
+                $tracking = (string)($d['tracking_number'] ?? '');
+                $cost = (float)($d['shipment_cost']['amount'] ?? $cost);
+                $pdf = '';
+                $href = $d['label_download']['href'] ?? '';
+                if ($href !== '') {
+                    $ch = curl_init($href);
+                    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
+                        CURLOPT_HTTPHEADER => ['api-key: ' . self::apiKey()]]);
+                    $pdf = (string)curl_exec($ch);
+                    curl_close($ch);
+                }
+            }
+            $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,service,tracking_number,cost,currency,status,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
+                (int)$oID . ",'" . zen_db_input($labelId) . "','" . zen_db_input($shipmentId) . "','" .
+                zen_db_input((string)$rate['carrier_id']) . "','" . zen_db_input((string)($rate['service_type'] ?? $rate['service_code'])) . "','" .
+                zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','" .
+                zen_db_input(base64_encode($pdf)) . "','" . zen_db_input($idem) . "'," .
+                (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+            $rowId = (int)$db->Insert_ID();
+            self::audit($oID, $rowId, 'buy', $rate['service_type'] . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . (self::demoMode() ? ' (demo)' : ''));
+            unset($_SESSION['jns_pl_quote_' . $oID]);
+            unset($_SESSION['jns_pl_balance_cache']);
+
+            if (!empty($_POST['mark_shipped'])) {
+                $statusId = (int)self::setting('shipped_status_id', '');
+                if ($statusId <= 0) $statusId = self::detectShippedStatusId();
+                $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
+                    ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
+                $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY .
+                    " (orders_id,orders_status_id,date_added,customer_notified,comments) VALUES (" .
+                    (int)$oID . "," . $statusId . ",NOW(),0,'" .
+                    zen_db_input('Label purchased: ' . $rate['service_type'] . ' tracking ' . $tracking) . "')");
+                self::audit($oID, $rowId, 'mark_shipped', 'status ' . $statusId);
+            }
+            if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
+            return ['ok' => true, 'message' => 'Label purchased: ' . $rate['service_type'] . ' $' .
+                number_format($cost, 2) . ' tracking ' . $tracking . '. Use Reprint to print.'];
+        }
+
+        if ($action === 'reprint' || $action === 'void') {
+            global $db;
+            $rowId = (int)($_POST['label_row_id'] ?? 0);
+            $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE id=" . $rowId . " AND orders_id=" . (int)$oID . " LIMIT 1");
+            if ($r->EOF) return ['ok' => false, 'message' => 'Shipping Labels: label not found.'];
+            if ($action === 'reprint') {
+                $pdf = base64_decode((string)$r->fields['label_pdf']);
+                if ($pdf === '') return ['ok' => false, 'message' => 'Shipping Labels: no stored PDF for this label.'];
+                self::audit($oID, $rowId, 'reprint', (string)$r->fields['tracking_number']);
+                self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
+            }
+            // void
+            if ($r->fields['status'] === 'voided') return ['ok' => false, 'message' => 'Shipping Labels: already voided.'];
+            if (!self::demoMode() && strpos((string)$r->fields['label_id'], 'demo-') !== 0) {
+                $res = self::api('PUT', '/v2/labels/' . urlencode($r->fields['label_id']) . '/void');
+                if (!$res['ok']) return ['ok' => false, 'message' => 'Shipping Labels void failed: ' . $res['error']];
+            }
+            $db->Execute("UPDATE " . self::table('zenx_labels') . " SET status='voided', voided_at=NOW() WHERE id=" . $rowId);
+            self::audit($oID, $rowId, 'void', (string)$r->fields['tracking_number']);
+            return ['ok' => true, 'message' => 'Label voided: ' . $r->fields['tracking_number']];
+        }
+        return null;
+    }
+
+    private static function detectShippedStatusId()
+    {
+        global $db;
+        if (defined('TABLE_ORDERS_STATUS')) {
+            $r = $db->Execute("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS .
+                " WHERE LOWER(orders_status_name) LIKE '%shipped%' ORDER BY orders_status_id LIMIT 1");
+            if (!$r->EOF) return (int)$r->fields['orders_status_id'];
+            $r = $db->Execute("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS .
+                " WHERE LOWER(orders_status_name) LIKE '%delivered%' ORDER BY orders_status_id LIMIT 1");
+            if (!$r->EOF) return (int)$r->fields['orders_status_id'];
+        }
+        return 3;
+    }
+    private static function streamPdf($pdf, $filename)
+    {
+        while (ob_get_level() > 0) ob_end_clean();
+        header('Content-Type: application/pdf');
+        header('Content-Disposition: inline; filename="' . $filename . '"');
+        header('Content-Length: ' . strlen($pdf));
+        echo $pdf;
+        exit;
+    }
+    private static function demoPdf($oID, $service, $tracking)
+    {
+        $text = 'DEMO LABEL - NOT VALID FOR SHIPPING';
+        $lines = [$text, 'Order ' . $oID, $service, 'Tracking ' . $tracking];
+        $content = "BT /F1 16 Tf 40 720 Td";
+        foreach ($lines as $i => $line) {
+            $esc = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $line);
+            $content .= ($i ? ' 0 -28 Td' : '') . " ($esc) Tj";
+        }
+        $content .= ' ET';
+        $objs = [];
+        $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
+        $objs[] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+        $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 432 288] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>';
+        $objs[] = '<< /Length ' . strlen($content) . " >>\nstream\n" . $content . "\nendstream";
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        $pdf = "%PDF-1.4\n"; $offsets = [];
+        foreach ($objs as $i => $obj) {
+            $offsets[] = strlen($pdf);
+            $pdf .= ($i + 1) . " 0 obj\n" . $obj . "\nendobj\n";
+        }
+        $xref = strlen($pdf);
+        $pdf .= "xref\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
+        foreach ($offsets as $off) $pdf .= sprintf("%010d 00000 n \n", $off);
+        $pdf .= "trailer\n<< /Size " . (count($objs) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xref . "\n%%EOF";
+        return $pdf;
+    }
+
+    public static function renderPanel($oID)
+    {
+        if (!self::schemaExists()) return '';
+        if (!self::allowed()) return '';
+        global $db;
+        $data = self::orderData($oID);
+        if (!$data) return '';
+        $o = $data['order'];
+        $token = self::e($_SESSION['securityToken'] ?? '');
+        $formAction = zen_href_link(FILENAME_ORDERS, 'oID=' . (int)$oID . '&action=edit');
+        $quote = $_SESSION['jns_pl_quote_' . $oID] ?? null;
+        $idem = bin2hex(random_bytes(16));
+        // After Get Rates, keep the package values that were quoted.
+        $formCount = (int)$data['pkg_count']; $formWeight = $data['weight']; $formDims = $data['dims'];
+        if ($quote && !empty($quote['shipment']['packages'])) {
+            $qp = $quote['shipment']['packages'];
+            $formCount = count($qp);
+            $formWeight = (float)($qp[0]['weight']['value'] ?? $formWeight);
+            $formDims = [(float)($qp[0]['dimensions']['length'] ?? $formDims[0]),
+                         (float)($qp[0]['dimensions']['width'] ?? $formDims[1]),
+                         (float)($qp[0]['dimensions']['height'] ?? $formDims[2])];
+        }
+
+        $labels = [];
+        $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE orders_id=" . (int)$oID . " ORDER BY id DESC");
+        while (!$r->EOF) { $labels[] = $r->fields; $r->MoveNext(); }
+
+        $h = '<style>
+#zenx-print-labels{color:#172b3a!important;color-scheme:light}
+#zenx-print-labels .panel,#zenx-print-labels{background:#fbfdff!important}
+#zenx-print-labels h3,#zenx-print-labels h4,#zenx-print-labels p,#zenx-print-labels label,#zenx-print-labels td,#zenx-print-labels th{color:#172b3a!important}
+#zenx-print-labels h3{font-size:20px!important;font-weight:700!important;line-height:1.3!important}
+#zenx-print-labels h3 small{color:#43586b!important;font-size:13px!important}
+#zenx-print-labels table{background:#fff!important;border-collapse:collapse!important}
+#zenx-print-labels th,#zenx-print-labels td{background:#fff!important;border-color:#d7e1ec!important;padding:7px 9px!important}
+#zenx-print-labels thead th{background:#eaf1f8!important}
+#zenx-print-labels form{display:flex!important;flex-wrap:wrap!important;align-items:flex-end!important;gap:10px 14px!important}
+#zenx-print-labels form>strong{flex:0 0 100%!important;font-size:15px!important}
+#zenx-print-labels label{display:inline-flex!important;flex-direction:column!important;gap:4px!important;font-weight:600!important;margin:0!important}
+#zenx-print-labels label:has(>input[type="checkbox"]),#zenx-print-labels label:has(>input[type="radio"]){flex-direction:row!important;align-items:center!important;font-weight:500!important;padding-bottom:7px!important}
+#zenx-print-labels input[type="text"],#zenx-print-labels input[type="number"],#zenx-print-labels select,#zenx-print-labels textarea{background:#fff!important;color:#102a43!important;border:1px solid #91a9bf!important;border-radius:6px!important;min-height:34px!important;padding:6px 8px!important;box-shadow:none!important}
+#zenx-print-labels input::placeholder{color:#526f84!important;opacity:1!important}
+#zenx-print-labels input[type="checkbox"],#zenx-print-labels input[type="radio"]{accent-color:#1769c2!important;width:16px!important;height:16px!important;margin:0!important}
+#zenx-print-labels input:focus,#zenx-print-labels select:focus,#zenx-print-labels textarea:focus{border-color:#1769c2!important;outline:2px solid rgba(23,105,194,.25)!important;outline-offset:1px!important}
+#zenx-print-labels .btn-default{background:#fff!important;color:#173a56!important;border:1px solid #91a9bf!important}
+#zenx-print-labels .btn-default:hover,#zenx-print-labels .btn-default:focus{background:#eaf1f8!important;color:#102a43!important}
+#zenx-print-labels .btn-primary{background:#1769c2!important;color:#fff!important;border-color:#1769c2!important}
+#zenx-print-labels .btn-danger{background:#b42318!important;color:#fff!important;border-color:#b42318!important}
+#zenx-print-labels .jns-pl-step{font-size:16px!important;font-weight:700!important;margin:14px 0 8px!important;color:#102a43!important}
+#zenx-print-labels .jns-pl-rates{display:flex!important;flex-direction:column!important;gap:8px!important;width:100%!important}
+#zenx-print-labels label.jns-pl-rate{display:flex!important;flex-direction:row!important;align-items:center!important;gap:10px!important;background:#fff!important;border:2px solid #b6c6d6!important;border-radius:8px!important;padding:12px 14px!important;font-size:16px!important;cursor:pointer!important;width:100%!important;box-sizing:border-box!important}
+#zenx-print-labels label.jns-pl-rate:has(input:checked){border-color:#1769c2!important;background:#eaf3fd!important}
+#zenx-print-labels .jns-pl-rate .jns-pl-cost{margin-left:auto!important;font-size:18px!important;font-weight:800!important;color:#102a43!important}
+#zenx-print-labels .jns-pl-buybar{position:sticky!important;bottom:0!important;z-index:50!important;display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:12px 18px!important;background:#102a43!important;border-radius:10px!important;padding:14px 16px!important;margin-top:12px!important;width:100%!important;box-sizing:border-box!important;box-shadow:0 -4px 18px rgba(16,42,67,.35)!important}
+#zenx-print-labels .jns-pl-buybar label{color:#fff!important;font-size:15px!important}
+#zenx-print-labels .jns-pl-buybar input[name="confirm_amount"]{font-weight:800!important;font-size:16px!important}
+#zenx-print-labels button.jns-pl-buy{font-size:19px!important;font-weight:800!important;padding:14px 28px!important;border-radius:10px!important;background:#1a9e4b!important;border:2px solid #147a39!important;color:#fff!important;cursor:pointer!important;margin-left:auto!important}
+#zenx-print-labels button.jns-pl-buy:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
+#zenx-print-labels button.jns-pl-getrates{font-size:16px!important;font-weight:700!important;padding:10px 22px!important}
+#zenx-print-labels .jns-pl-balance{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:10px 16px!important;background:#eaf3fd!important;border:2px solid #1769c2!important;border-radius:10px!important;padding:12px 14px!important;margin:10px 0!important}
+#zenx-print-labels .jns-pl-balance.low{background:#fff4e5!important;border-color:#d97706!important}
+#zenx-print-labels .jns-pl-balance .amt{font-size:22px!important;font-weight:800!important;color:#102a43!important}
+#zenx-print-labels .jns-pl-lowwarn{background:#fdecea!important;border:2px solid #b42318!important;color:#7a1a12!important;border-radius:8px!important;padding:10px 14px!important;font-weight:700!important;width:100%!important;box-sizing:border-box!important}
+#zenx-print-labels button.jns-pl-addfunds{font-size:16px!important;font-weight:800!important;padding:10px 20px!important;border-radius:8px!important;background:#1769c2!important;border:2px solid #0f4f94!important;color:#fff!important;cursor:pointer!important}
+#zenx-print-labels button.jns-pl-addfunds:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
+</style>';
+        $h .= '<div id="zenx-print-labels" style="border:1px solid #b6c6d6;border-radius:8px;padding:14px;margin:16px 0;background:#f4f8fc">';
+        $h .= '<h3 style="margin-top:0">zenX Shipping Labels' . (self::demoMode() ? ' <span style="color:#b00">(DEMO MODE - no real labels)</span>' : '') . '</h3>';
+        if (!empty($_SESSION['jns_pl_flash_' . $oID])) {
+            $flash = $_SESSION['jns_pl_flash_' . $oID];
+            unset($_SESSION['jns_pl_flash_' . $oID]);
+            $okFlash = !empty($flash['ok']);
+            $h .= '<p style="border:2px solid ' . ($okFlash ? '#1a9e4b' : '#b42318') . ';background:' .
+                ($okFlash ? '#e9f9ef' : '#fdecea') . ';border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600">' .
+                self::e($flash['message'] ?? '') . '</p>';
+        }
+        // ShipStation Balance + Add Funds
+        $balInfo = self::balanceInfo();
+        $threshold = (float)self::setting('low_balance_threshold', '25');
+        $balAmt = $balInfo['balance'] ?? null;
+        $isLow = $balAmt !== null && $balAmt < $threshold;
+        $fundedCarriers = array_values(array_filter($balInfo['carriers'] ?? [], static function ($c) {
+            return !empty($c['requires_funded']);
+        }));
+        $h .= '<div class="jns-pl-balance' . ($isLow ? ' low' : '') . '">';
+        if (!$balInfo['ok']) {
+            $h .= '<span><strong>ShipStation Balance:</strong> could not read (' . self::e($balInfo['error']) . ')</span>';
+        } elseif ($balAmt === null) {
+            $h .= '<span><strong>ShipStation Balance:</strong> no funded carrier balance reported (own-account carriers bill directly)</span>';
+        } else {
+            $h .= '<span><strong>ShipStation Balance' . (!empty($balInfo['demo']) ? ' (DEMO)' : '') . ':</strong> ' .
+                '<span class="amt">$' . number_format((float)$balAmt, 2) . '</span>' .
+                ($isLow ? ' <strong style="color:#b45309">LOW — add funds before buying labels</strong>' : '') . '</span>';
+        }
+        if ($fundedCarriers) {
+            $fundIdem = bin2hex(random_bytes(16));
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" id="jns-pl-funds-form" style="margin:0">';
+            $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+            $h .= '<input type="hidden" name="jns_pl_action" value="add_funds">';
+            $h .= '<input type="hidden" name="idem" value="' . $fundIdem . '">';
+            $h .= '<label>Add funds $ <input type="number" step="0.01" min="10" max="500" name="funds_amount" id="jns-pl-funds-amount" value="25.00" style="width:90px"></label>';
+            if (count($fundedCarriers) > 1) {
+                $h .= '<label>To <select name="funds_carrier_id" id="jns-pl-funds-carrier">';
+                foreach ($fundedCarriers as $fc) {
+                    $h .= '<option value="' . self::e($fc['carrier_id']) . '">' . self::e($fc['name']) .
+                        ($fc['balance'] !== null ? ' ($' . number_format((float)$fc['balance'], 2) . ')' : '') . '</option>';
+                }
+                $h .= '</select></label>';
+            } else {
+                $h .= '<input type="hidden" name="funds_carrier_id" value="' . self::e($fundedCarriers[0]['carrier_id']) . '">';
+            }
+            $h .= '<input type="hidden" name="confirm_funds_amount" id="jns-pl-funds-confirm-amount" value="25.00">';
+            $h .= '<label><input type="checkbox" name="confirm_funds" id="jns-pl-funds-confirm" value="1"> Charge payment method on file</label>';
+            $h .= '<button type="submit" class="jns-pl-addfunds" id="jns-pl-addfunds-btn" disabled>Add Funds</button>';
+            $h .= '</form>';
+            $h .= '<small style="flex:0 0 100%">Min $10, max $500. This charges the payment method on file in ShipStation' .
+                (!empty($balInfo['demo']) ? ' — DEMO mode: no real charge' : '') .
+                '. If ShipStation has not enabled API add-funds for this account, use ' .
+                '<a href="' . self::e(self::fundsUrl()) . '" target="_blank" rel="noopener">ShipStation Payments &amp; Subscription</a>.</small>';
+            $h .= '<script>(function(){var a=document.getElementById("jns-pl-funds-amount"),c=document.getElementById("jns-pl-funds-confirm"),h=document.getElementById("jns-pl-funds-confirm-amount"),b=document.getElementById("jns-pl-addfunds-btn");function sync(){var v=parseFloat(a.value||"0");h.value=isNaN(v)?"":v.toFixed(2);b.disabled=!(c.checked&&v>=10&&v<=500);b.textContent="Add Funds"+(v>0?" — $"+v.toFixed(2):"");}a.addEventListener("input",sync);c.addEventListener("change",sync);sync();})();</script>';
+        }
+        $h .= '</div>';
+        $h .= '<p>Ship to: <strong>' . self::e($o['delivery_name']) . '</strong>, ' .
+            self::e($o['delivery_street_address'] . ', ' . $o['delivery_city'] . ', ' . $o['delivery_state'] . ' ' . $o['delivery_postcode']) .
+            ($data['ship_method'] ? '<br>Customer chose: ' . self::e(strip_tags($data['ship_method'])) : '') . '</p>';
+
+        if (self::isPoBox($o)) {
+            $h .= '<p class="jns-pl-lowwarn">PO Box address — UPS does not deliver to PO Boxes, so UPS rates are hidden. Use FedEx or USPS.</p>';
+        }
+        // Quote form
+        $h .= '<p class="jns-pl-step">Step 1 — Package &amp; Get Rates</p>';
+        if (!empty($data['pkg_label'])) {
+            $h .= '<p style="margin:0 0 8px">Prefilled from order: <strong>' . (int)$data['pkg_count'] . ' package(s), ' .
+                self::e($data['pkg_label']) . ' ' . self::e($data['dims'][0]) . 'x' . self::e($data['dims'][1]) . 'x' . self::e($data['dims'][2]) .
+                ', ' . self::e($data['weight']) . ' lb each</strong> — change if the real box differs.</p>';
+        }
+        $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
+        $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+        $h .= '<input type="hidden" name="jns_pl_action" value="quote">';
+        $h .= '<label>Packages <input type="number" name="pkg_count" value="' . $formCount . '" min="1" max="20" style="width:60px"></label> ';
+        $h .= '<label>Weight lb each <input type="number" step="0.01" name="pkg_weight" value="' . self::e($formWeight) . '" style="width:80px"></label> ';
+        $h .= '<label>L <input type="number" step="0.1" name="pkg_length" value="' . self::e($formDims[0]) . '" style="width:60px"></label> ';
+        $h .= '<label>W <input type="number" step="0.1" name="pkg_width" value="' . self::e($formDims[1]) . '" style="width:60px"></label> ';
+        $h .= '<label>H <input type="number" step="0.1" name="pkg_height" value="' . self::e($formDims[2]) . '" style="width:60px"></label> ';
+        $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Rates</button></form>';
+        if (!$quote || empty($quote['rates'])) {
+            $h .= '<p style="margin:10px 0 0;color:#43586b">After you click <strong>Get Rates</strong>, the services, exact cost, and a big <strong>Buy &amp; Print Label</strong> button appear right here.</p>';
+        }
+
+        // Buy form from quote
+        if ($quote && !empty($quote['rates'])) {
+            // Preselect the service the customer chose, else cheapest.
+            $rates = $quote['rates'];
+            $chosenText = strtolower(strip_tags($data['ship_method']));
+            $selIdx = 0; $best = null;
+            foreach ($rates as $i => $rate) {
+                $amt = (float)($rate['shipping_amount']['amount'] ?? 0);
+                if ($best === null || $amt < $best) { $best = $amt; $selIdx = $i; }
+            }
+            foreach ($rates as $i => $rate) {
+                $svc = strtolower((string)($rate['service_type'] ?? ''));
+                $carrier = strtolower((string)($rate['carrier_id'] ?? ''));
+                $carrierHit = false;
+                foreach (['fedex', 'ups', 'usps', 'dhl'] as $cn) {
+                    if (strpos($chosenText, $cn) !== false &&
+                        (strpos($svc, $cn) !== false || strpos($carrier, $cn) !== false)) $carrierHit = true;
+                }
+                // "Ground Home Delivery" (checkout wording) = "FedEx Home Delivery" service.
+                $groundHit = strpos($chosenText, 'ground') !== false &&
+                    (strpos($svc, 'ground') !== false || strpos($svc, 'home delivery') !== false);
+                if ($carrierHit && ($groundHit || strpos($chosenText, 'ground') === false)) { $selIdx = $i; break; }
+            }
+            if (self::isPoBox($o)) {
+                // Never preselect UPS for a PO Box; prefer FedEx, then USPS.
+                $selSvcNow = strtolower((string)($rates[$selIdx]['service_type'] ?? ''));
+                if (preg_match('/^ups\b/', $selSvcNow)) {
+                    foreach (['fedex', 'usps'] as $pref) {
+                        foreach ($rates as $i => $rate) {
+                            if (strpos(strtolower((string)($rate['service_type'] ?? '')), $pref) !== false) {
+                                $selIdx = $i; break 2;
+                            }
+                        }
+                    }
+                }
+            }
+            $selAmt = number_format((float)($rates[$selIdx]['shipping_amount']['amount'] ?? 0), 2, '.', '');
+            $selSvc = (string)($rates[$selIdx]['service_type'] ?? $rates[$selIdx]['service_code'] ?? '');
+            $h .= '<p class="jns-pl-step">Step 2 — Pick a service, confirm cost, Buy &amp; Print</p>';
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="jns-pl-buy-form">';
+            $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+            $h .= '<input type="hidden" name="jns_pl_action" value="buy">';
+            $h .= '<input type="hidden" name="idem" value="' . $idem . '">';
+            $h .= '<input type="hidden" name="print_now" value="1">';
+            $h .= '<div class="jns-pl-rates">';
+            foreach ($rates as $i => $rate) {
+                $amt = (float)($rate['shipping_amount']['amount'] ?? 0);
+                $svc = (string)($rate['service_type'] ?? $rate['service_code']);
+                $h .= '<label class="jns-pl-rate"><input type="radio" name="rate_id" value="' . self::e($rate['rate_id']) . '"' .
+                    ($i === $selIdx ? ' checked' : '') . ' data-amount="' . number_format($amt, 2, '.', '') .
+                    '" data-service="' . self::e($svc) . '" data-requires="' .
+                    (!empty($rate['_requires_funded']) ? '1' : '0') . '" data-balance="' .
+                    (isset($rate['_balance']) && $rate['_balance'] !== null ? number_format((float)$rate['_balance'], 2, '.', '') : '') .
+                    '"> <span>' . self::e($svc) .
+                    (!empty($rate['delivery_days']) ? ' <small>(' . (int)$rate['delivery_days'] . ' days)</small>' : '') .
+                    '</span><span class="jns-pl-cost">$' . number_format($amt, 2) . '</span></label>';
+            }
+            $h .= '</div>';
+            $h .= '<div class="jns-pl-buybar">';
+            $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_amount" id="jns-pl-amount" value="' . $selAmt . '" readonly style="width:90px"></label>';
+            $h .= '<label><input type="checkbox" name="confirm_cost" id="jns-pl-confirm" value="1"> Yes, buy this label</label>';
+            $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark order shipped</label>';
+            $selRate = $rates[$selIdx];
+            $selLow = !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
+                $selRate['_balance'] !== null && (float)$selRate['_balance'] < (float)$selAmt;
+            $h .= '<div class="jns-pl-lowwarn" id="jns-pl-lowwarn"' . ($selLow ? '' : ' style="display:none"') . '>' .
+                ($selLow ? 'ShipStation Balance $' . number_format((float)$selRate['_balance'], 2) .
+                    ' is below this label cost $' . number_format((float)$selAmt, 2) . '. Add funds above, then buy.' : '') . '</div>';
+            $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-buy-btn" disabled>Buy &amp; Print Label — $' . $selAmt . '</button>';
+            $h .= '</div>';
+            $h .= '<p style="margin:8px 0 0;color:#43586b">Tick <strong>“Yes, buy this label”</strong> to enable the green button. The label PDF opens in a new tab to print. Selected: <strong id="jns-pl-sel-svc">' . self::e($selSvc) . '</strong></p>';
+            if (!empty($quote['errors'])) {
+                $h .= '<p style="margin:8px 0 0;color:#8a5a00;font-size:13px">Some carriers could not quote: ' .
+                    self::e(implode(' ', array_slice($quote['errors'], 0, 3))) . '</p>';
+            }
+            $h .= '<script>(function(){var amt=document.getElementById("jns-pl-amount"),btn=document.getElementById("jns-pl-buy-btn"),chk=document.getElementById("jns-pl-confirm"),svc=document.getElementById("jns-pl-sel-svc");function sync(){var r=document.querySelector("#zenx-print-labels input[name=rate_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Buy & Print Label \u2014 $"+Number(r.dataset.amount).toFixed(2);if(svc)svc.textContent=r.dataset.service;}var low=r&&r.dataset.requires==="1"&&r.dataset.balance!==""&&parseFloat(r.dataset.balance)<parseFloat(r.dataset.amount);var w=document.getElementById("jns-pl-lowwarn");if(w){w.style.display=low?"block":"none";if(low)w.textContent="ShipStation Balance $"+Number(r.dataset.balance).toFixed(2)+" is below this label cost $"+Number(r.dataset.amount).toFixed(2)+". Add funds above, then buy.";}btn.disabled=!chk.checked||low;}document.querySelectorAll("#zenx-print-labels input[name=rate_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
+            $h .= '</form>';
+        }
+
+        // Existing labels
+        if ($labels) {
+            $h .= '<h4>Labels for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
+            foreach ($labels as $lab) {
+                $h .= '<tr><td>' . self::e(substr($lab['created_at'], 0, 16)) . '</td><td>' . self::e($lab['service']) .
+                    '</td><td>' . self::e($lab['tracking_number']) . '</td><td>$' . number_format((float)$lab['cost'], 2) .
+                    '</td><td>' . self::e($lab['status']) . '</td><td>';
+                $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
+                    '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                    '<input type="hidden" name="jns_pl_action" value="reprint">' .
+                    '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
+                    '<button type="submit" class="btn btn-default btn-xs">Reprint</button></form> ';
+                if ($lab['status'] !== 'voided') {
+                    $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline" onsubmit="return confirm(\'Void this label?\')">' .
+                        '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                        '<input type="hidden" name="jns_pl_action" value="void">' .
+                        '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
+                        '<button type="submit" class="btn btn-danger btn-xs">Void</button></form>';
+                }
+                $h .= '</td></tr>';
+            }
+            $h .= '</tbody></table>';
+        }
+        $h .= '</div>';
+        return $h;
+    }
+}
