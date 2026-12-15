@@ -37,6 +37,9 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 3. Tools > Shipping Labels: enter your ShipStation v2 API key and
    ship-from address, check allowed admin profiles.
 4. Optional: turn on Demo mode first to see the flow with mock rates.
+5. Optional: Tools > Layout Boxes Controller > enable `track_orders.php`
+   for the Track Orders sidebox (added off by default; an existing Ty
+   Package Tracker layout setting is reused).
 
 ## Use
 
@@ -106,10 +109,27 @@ and old Ty `track_id` rows keep displaying. Nothing is deleted.
 Demo mode advances mock tracking (label created → in transit → out for
 delivery → delivered) with no API call and no customer email.
 
+External services: ShipStation API v2 (`api.shipstation.com`) for
+rates, label purchase/void, balance/Add Funds, freight quotes/booking
+and tracking; carrier tracking links (UPS/FedEx/USPS/DHL) are plain
+links shown to customers. Demo mode makes no external call.
+
+## Upgrade
+
+Copy the new `JnsPrintLabels` folder over `zc_plugins/JnsPrintLabels/`,
+then Plugin Manager > Upgrade when prompted. The schema step is
+idempotent: the five `<prefix>zenx_labels*` /
+`<prefix>zenx_freight_shipments` tables and any missing tracking
+columns are created only if missing, so labels, freight bookings,
+audit/funds history, settings and your saved ShipStation API key are
+preserved.
+
 ## Uninstall
 
 Admin > Modules > Plugin Manager > uninstall **zenX Shipping Labels**.
 This removes the Tools menu entry and its admin-profile registration.
+The `track_orders.php` layout entry is retained (it may be Ty Package
+Tracker's) - disable it in Layout Boxes Controller if unwanted.
 Label, freight, audit, funds and settings tables are **retained** so tracking
 and purchase history are not destroyed; reinstalling picks them back up.
 
@@ -124,6 +144,11 @@ DROP TABLE IF EXISTS PREFIX_zenx_labels_settings;
 DROP TABLE IF EXISTS PREFIX_zenx_freight_shipments;
 ```
 
-Then delete the `zc_plugins/JnsPrintLabels` folder.
+Then delete the `zc_plugins/JnsPrintLabels` folder. Note: install also
+adds `track_id1`-`track_id5` columns to `orders_status_history` if
+missing (the same slots Ty Package Tracker uses); the purge above
+deliberately leaves those columns and any tracking values in them, so
+order history is never destroyed - drop them manually only if you are
+sure nothing else uses them.
 
 GPL-2.0. Not affiliated with ShipStation.
