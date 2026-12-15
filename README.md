@@ -3,6 +3,10 @@
 Buy and print ShipStation API v2 parcel labels and book LTL freight
 from the Zen Cart admin order-edit page — no need to open ShipStation.
 
+- Package type picker including USPS Flat Rate Envelope / Legal /
+  Padded Envelope and Small / Medium / Large Flat Rate Box (fixed
+  Priority Mail price up to 70 lb); Flat Rate variants also appear
+  as separate, labelled rates and are bought with that package type
 - Package count, weight and dimensions (prefilled from the order when
   package/product dimension data exists; editable either way)
 - Live rate quote, pick a service, confirm the exact cost, then buy
@@ -44,7 +48,11 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 ## Use
 
 Customers > Orders > Edit: in the **zenX Shipping Labels** panel,
-check packages/weight/dimensions, **Get Rates**, pick a service,
+pick the **Package type** (My box / package, or a USPS Flat Rate
+   envelope/box such as Flat Rate Padded Envelope — fixed Priority
+   Mail price up to 70 lb in the actual USPS packaging), check
+   packages/weight/dimensions, **Get Rates**, pick a service
+   (Flat Rate variants are listed with their package name),
 confirm the exact cost, tick “Yes, buy this label”, then
 **Buy & Print Label**. Tracking is saved; **Reprint**/**Void** anytime.
 

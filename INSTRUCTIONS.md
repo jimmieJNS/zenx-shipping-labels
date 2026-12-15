@@ -19,8 +19,11 @@ when present; package fields are always editable.
 
 ## Use
 1. Customers > Orders > Edit an order.
-2. In the **zenX Shipping Labels** panel, check packages / weight /
-   dimensions.
+2. In the **zenX Shipping Labels** panel, pick the **Package type**
+   (My box / package, or a USPS Flat Rate envelope/box such as Flat
+   Rate Padded Envelope — fixed Priority Mail price up to 70 lb in
+   the actual USPS packaging; dimensions fill in automatically),
+   then check packages / weight / dimensions.
 3. **Get Rates**, pick a service.
 4. Confirm the exact cost, tick "Yes, buy this label".
 5. **Buy & Print Label** — the PDF opens in a new tab; print it.

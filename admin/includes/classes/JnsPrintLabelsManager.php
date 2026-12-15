@@ -599,6 +599,43 @@ class JnsPrintLabelsManager
             'address_residential_indicator' => 'no',
         ];
     }
+    /**
+     * Package types offered in Step 1. USPS Flat Rate variants come back
+     * from ShipStation as separate rates sharing the usps_priority_mail
+     * service_code, distinguished only by package_type — they must be
+     * kept, labelled, and bought with that package_code, or the padded
+     * envelope ($12.17) collapses into weight-based Priority (~$10).
+     * code => [label, fixed dims or null, isFlatRate]
+     */
+    public static function packageTypes()
+    {
+        return [
+            '' => ['My box / package', null, false],
+            'thick_envelope' => ['USPS Thick Envelope', null, false],
+            'flat_rate_envelope' => ['USPS Flat Rate Envelope', [12.5, 9.5, 1], true],
+            'flat_rate_legal_envelope' => ['USPS Flat Rate Legal Envelope', [15, 9.5, 1], true],
+            'flat_rate_padded_envelope' => ['USPS Flat Rate Padded Envelope', [12.5, 9.5, 1], true],
+            'small_flat_rate_box' => ['USPS Small Flat Rate Box', [8.7, 5.4, 1.8], true],
+            'medium_flat_rate_box' => ['USPS Medium Flat Rate Box', [11.25, 8.75, 6], true],
+            'large_flat_rate_box' => ['USPS Large Flat Rate Box', [12, 11.75, 5.5], true],
+        ];
+    }
+    public static function packageTypeLabel($code)
+    {
+        $code = (string)$code;
+        if ($code === 'package') return 'Package';
+        $types = self::packageTypes();
+        return $types[$code][0] ?? ucwords(str_replace('_', ' ', $code));
+    }
+    /** Rate name with its package type, so Flat Rate variants are visible. */
+    public static function rateDisplayName($rate)
+    {
+        $svc = (string)($rate['service_type'] ?? $rate['service_code'] ?? '');
+        $pkg = (string)($rate['package_type'] ?? $rate['package_code'] ?? '');
+        if ($pkg === '') return $svc;
+        $label = self::packageTypeLabel($pkg);
+        return stripos($svc, $label) === false ? $svc . ' — ' . $label : $svc;
+    }
     private static function packagesFromPost()
     {
         $count = max(1, min(20, (int)($_POST['pkg_count'] ?? 1)));
@@ -606,12 +643,21 @@ class JnsPrintLabelsManager
         $l = max(1, (float)($_POST['pkg_length'] ?? 12));
         $wd = max(1, (float)($_POST['pkg_width'] ?? 12));
         $h = max(1, (float)($_POST['pkg_height'] ?? 12));
+        $type = (string)($_POST['pkg_type'] ?? '');
+        $types = self::packageTypes();
+        if (!isset($types[$type])) $type = '';
+        if ($types[$type][1] !== null) {
+            // Flat Rate packaging has fixed USPS dimensions.
+            list($l, $wd, $h) = $types[$type][1];
+        }
         $pkgs = [];
         for ($i = 0; $i < $count; $i++) {
-            $pkgs[] = [
+            $pkg = [
                 'weight' => ['value' => $w, 'unit' => 'pound'],
                 'dimensions' => ['unit' => 'inch', 'length' => $l, 'width' => $wd, 'height' => $h],
             ];
+            if ($type !== '') $pkg['package_code'] = $type;
+            $pkgs[] = $pkg;
         }
         return $pkgs;
     }
@@ -838,6 +884,12 @@ class JnsPrintLabelsManager
         }
 
         if ($action === 'quote') {
+            $pkgType = (string)($_POST['pkg_type'] ?? '');
+            $pkgTypes = self::packageTypes();
+            if (isset($pkgTypes[$pkgType]) && $pkgTypes[$pkgType][2] &&
+                (float)($_POST['pkg_weight'] ?? 0) > 70) {
+                return ['ok' => false, 'message' => 'Shipping Labels: USPS Flat Rate packaging is limited to 70 lb per package. Lower the weight or pick My box / package.'];
+            }
             $pkgs = self::packagesFromPost();
             $shipment = ['validate_address' => 'no_validation',
                 'ship_to' => self::shipTo($data['order']), 'ship_from' => self::shipFrom(), 'packages' => $pkgs];
@@ -847,7 +899,14 @@ class JnsPrintLabelsManager
                     ['rate_id' => 'demo-ups-ground', 'carrier_id' => 'demo-ups', 'service_code' => 'ups_ground',
                      'service_type' => 'UPS Ground (DEMO)', 'shipping_amount' => ['amount' => 12.34, 'currency' => 'USD'], 'delivery_days' => 3],
                     ['rate_id' => 'demo-usps-ga', 'carrier_id' => 'demo-usps', 'service_code' => 'usps_ground_advantage',
-                     'service_type' => 'USPS Ground Advantage (DEMO)', 'shipping_amount' => ['amount' => 8.56, 'currency' => 'USD'], 'delivery_days' => 4],
+                     'service_type' => 'USPS Ground Advantage (DEMO)', 'package_type' => 'package',
+                     'shipping_amount' => ['amount' => 8.56, 'currency' => 'USD'], 'delivery_days' => 4],
+                    ['rate_id' => 'demo-usps-priority', 'carrier_id' => 'demo-usps', 'service_code' => 'usps_priority_mail',
+                     'service_type' => 'USPS Priority Mail (DEMO)', 'package_type' => 'package',
+                     'shipping_amount' => ['amount' => 9.96, 'currency' => 'USD'], 'delivery_days' => 2],
+                    ['rate_id' => 'demo-usps-priority-padded', 'carrier_id' => 'demo-usps', 'service_code' => 'usps_priority_mail',
+                     'service_type' => 'USPS Priority Mail (DEMO)', 'package_type' => 'flat_rate_padded_envelope',
+                     'shipping_amount' => ['amount' => 12.17, 'currency' => 'USD'], 'delivery_days' => 2],
                 ];
             } else {
                 $carriers = self::carrierIds($shipment['ship_to']['country_code']);
@@ -877,8 +936,12 @@ class JnsPrintLabelsManager
                     }
                     if ($total <= 0 || empty($rate['rate_id'])) continue;
                     $rate['shipping_amount'] = ['amount' => round($total, 2), 'currency' => 'USD'];
+                    // Package type is part of the identity: USPS Flat Rate
+                    // envelope/box variants share usps_priority_mail with
+                    // weight-based Priority and must not dedupe away.
                     $key = preg_replace('/_walleted$/', '', strtolower((string)($rate['carrier_code'] ?? $rate['carrier_id'] ?? ''))) . '|' .
-                        strtolower((string)($rate['service_code'] ?? $rate['service_type'] ?? ''));
+                        strtolower((string)($rate['service_code'] ?? $rate['service_type'] ?? '')) . '|' .
+                        strtolower((string)($rate['package_type'] ?? $rate['package_code'] ?? ''));
                     if (!isset($byService[$key]) ||
                         $total < (float)$byService[$key]['shipping_amount']['amount']) {
                         $byService[$key] = $rate;
@@ -932,6 +995,7 @@ class JnsPrintLabelsManager
             foreach ($quote['rates'] as $r) if ((string)($r['rate_id'] ?? '') === $rateId) $rate = $r;
             if (!$rate) return ['ok' => false, 'message' => 'Shipping Labels: pick a quoted rate first.'];
             $cost = (float)($rate['shipping_amount']['amount'] ?? 0);
+            $svcName = self::rateDisplayName($rate);
             if (empty($_POST['confirm_cost']) || abs((float)($_POST['confirm_amount'] ?? -1) - $cost) > 0.005) {
                 return ['ok' => false, 'message' => 'Shipping Labels: confirm the exact cost $' . number_format($cost, 2) . ' before buying.'];
             }
@@ -945,7 +1009,7 @@ class JnsPrintLabelsManager
             $balInfo = self::balanceInfo(true);
             $cb = self::carrierBalance($balInfo, (string)($rate['carrier_id'] ?? ''));
             if ($cb && !empty($cb['requires_funded']) && $cb['balance'] !== null && (float)$cb['balance'] < $cost) {
-                self::audit($oID, 0, 'buy_blocked_low_balance', $rate['service_type'] . ' $' .
+                self::audit($oID, 0, 'buy_blocked_low_balance', $svcName . ' $' .
                     number_format($cost, 2) . ' balance $' . number_format((float)$cb['balance'], 2));
                 return ['ok' => false, 'message' => 'ShipStation Balance $' . number_format((float)$cb['balance'], 2) .
                     ' is below this label cost $' . number_format($cost, 2) . '. Add funds in the Print Label panel, then buy again. No label was purchased.'];
@@ -954,11 +1018,28 @@ class JnsPrintLabelsManager
             $shipment['carrier_id'] = $rate['carrier_id'];
             $shipment['service_code'] = $rate['service_code'];
             $shipment['validate_address'] = 'no_validation';
+            // Buy the exact package that was quoted: a Flat Rate rate
+            // bought as a generic package would not be a Flat Rate label.
+            $ratePkg = (string)($rate['package_type'] ?? $rate['package_code'] ?? '');
+            $rateCarrier = strtolower((string)($rate['carrier_code'] ?? ''));
+            if ($ratePkg !== '' && (strpos($rateCarrier, 'usps') === 0 ||
+                strpos($rateCarrier, 'stamps') === 0 ||
+                strpos((string)($rate['service_code'] ?? ''), 'usps_') === 0)) {
+                $pkgTypes = self::packageTypes();
+                foreach ($shipment['packages'] as &$shipPkg) {
+                    $shipPkg['package_code'] = $ratePkg;
+                    if (isset($pkgTypes[$ratePkg]) && $pkgTypes[$ratePkg][1] !== null) {
+                        list($fl, $fw, $fh) = $pkgTypes[$ratePkg][1];
+                        $shipPkg['dimensions'] = ['unit' => 'inch', 'length' => $fl, 'width' => $fw, 'height' => $fh];
+                    }
+                }
+                unset($shipPkg);
+            }
 
             if (self::demoMode()) {
                 $labelId = 'demo-' . substr(md5($idem), 0, 12);
                 $tracking = 'DEMO' . strtoupper(substr(md5($idem . 't'), 0, 10));
-                $pdf = self::demoPdf($oID, $rate['service_type'], $tracking);
+                $pdf = self::demoPdf($oID, $svcName, $tracking);
                 $shipmentId = 'demo-shipment';
             } else {
                 $res = self::api('POST', '/v2/labels', [
@@ -988,20 +1069,20 @@ class JnsPrintLabelsManager
             $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status,tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
                 (int)$oID . ",'" . zen_db_input($labelId) . "','" . zen_db_input($shipmentId) . "','" .
                 zen_db_input((string)$rate['carrier_id']) . "','" . zen_db_input($carrierKey) . "','" .
-                zen_db_input((string)($rate['service_type'] ?? $rate['service_code'])) . "','" .
+                zen_db_input($svcName) . "','" .
                 zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','label_created','" .
                 zen_db_input($trackingUrl) . "','" .
                 zen_db_input(base64_encode($pdf)) . "','" . zen_db_input($idem) . "'," .
                 (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
             $rowId = (int)$db->Insert_ID();
-            self::audit($oID, $rowId, 'buy', $rate['service_type'] . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . (self::demoMode() ? ' (demo)' : ''));
+            self::audit($oID, $rowId, 'buy', $svcName . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . (self::demoMode() ? ' (demo)' : ''));
             unset($_SESSION['jns_pl_quote_' . $oID]);
             unset($_SESSION['jns_pl_balance_cache']);
 
             // Tracking: history slot (Ty format) + customer email link.
             $labelRow = ['id' => $rowId, 'orders_id' => (int)$oID,
                 'tracking_number' => $tracking, 'carrier_code' => $carrierKey,
-                'service' => (string)($rate['service_type'] ?? $rate['service_code'] ?? ''),
+                'service' => $svcName,
                 'tracking_url' => $trackingUrl, 'estimated_delivery' => ''];
             $emailed = false;
             if (!empty($_POST['notify_tracking']) && !self::demoMode()) {
@@ -1018,7 +1099,7 @@ class JnsPrintLabelsManager
                 $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
                     ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
                 self::recordHistory($oID, $statusId,
-                    'Shipped: ' . $rate['service_type'] . ' tracking ' . $tracking .
+                    'Shipped: ' . $svcName . ' tracking ' . $tracking .
                     ($trackingUrl !== '' ? ' ' . $trackingUrl : '') .
                     (self::demoMode() ? ' (DEMO label)' : ''),
                     $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
@@ -1026,13 +1107,13 @@ class JnsPrintLabelsManager
             } else {
                 $cur = self::orderRow($oID);
                 self::recordHistory($oID, (int)($cur['orders_status'] ?? 2),
-                    'Label purchased: ' . $rate['service_type'] . ' tracking ' . $tracking .
+                    'Label purchased: ' . $svcName . ' tracking ' . $tracking .
                     ($trackingUrl !== '' ? ' ' . $trackingUrl : '') .
                     (self::demoMode() ? ' (DEMO label)' : ''),
                     $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
             }
             if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
-            return ['ok' => true, 'message' => 'Label purchased: ' . $rate['service_type'] . ' $' .
+            return ['ok' => true, 'message' => 'Label purchased: ' . $svcName . ' $' .
                 number_format($cost, 2) . ' tracking ' . $tracking . '. Use Reprint to print.'];
         }
 
@@ -2087,8 +2168,10 @@ class JnsPrintLabelsManager
         $idem = bin2hex(random_bytes(16));
         // After Get Rates, keep the package values that were quoted.
         $formCount = (int)$data['pkg_count']; $formWeight = $data['weight']; $formDims = $data['dims'];
+        $formPkgType = '';
         if ($quote && !empty($quote['shipment']['packages'])) {
             $qp = $quote['shipment']['packages'];
+            $formPkgType = (string)($qp[0]['package_code'] ?? '');
             $formCount = count($qp);
             $formWeight = (float)($qp[0]['weight']['value'] ?? $formWeight);
             $formDims = [(float)($qp[0]['dimensions']['length'] ?? $formDims[0]),
@@ -2245,12 +2328,24 @@ class JnsPrintLabelsManager
         $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
         $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
         $h .= '<input type="hidden" name="jns_pl_action" value="quote">';
+        $h .= '<label>Package type <select name="pkg_type" id="jns-pl-pkg-type">';
+        foreach (self::packageTypes() as $ptCode => $pt) {
+            $h .= '<option value="' . self::e($ptCode) . '"' .
+                ($ptCode === $formPkgType ? ' selected' : '') .
+                ($pt[1] !== null ? ' data-dims="' . implode(',', $pt[1]) . '"' : '') .
+                '>' . self::e($pt[0]) . '</option>';
+        }
+        $h .= '</select></label> ';
         $h .= '<label>Packages <input type="number" name="pkg_count" value="' . $formCount . '" min="1" max="20" style="width:60px"></label> ';
         $h .= '<label>Weight lb each <input type="number" step="0.01" name="pkg_weight" value="' . self::e($formWeight) . '" style="width:80px"></label> ';
-        $h .= '<label>L <input type="number" step="0.1" name="pkg_length" value="' . self::e($formDims[0]) . '" style="width:60px"></label> ';
-        $h .= '<label>W <input type="number" step="0.1" name="pkg_width" value="' . self::e($formDims[1]) . '" style="width:60px"></label> ';
-        $h .= '<label>H <input type="number" step="0.1" name="pkg_height" value="' . self::e($formDims[2]) . '" style="width:60px"></label> ';
-        $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Rates</button></form>';
+        $h .= '<label>L <input type="number" step="0.1" name="pkg_length" id="jns-pl-pkg-l" value="' . self::e($formDims[0]) . '" style="width:60px"></label> ';
+        $h .= '<label>W <input type="number" step="0.1" name="pkg_width" id="jns-pl-pkg-w" value="' . self::e($formDims[1]) . '" style="width:60px"></label> ';
+        $h .= '<label>H <input type="number" step="0.1" name="pkg_height" id="jns-pl-pkg-h" value="' . self::e($formDims[2]) . '" style="width:60px"></label> ';
+        $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Rates</button>';
+        $h .= '<small style="flex:0 0 100%">USPS Flat Rate = fixed Priority Mail price up to 70 lb in the actual USPS Flat Rate envelope/box ' .
+            '(e.g. Padded Envelope). Pick the packaging you will really use; dimensions fill in automatically. ' .
+            'Flat Rate options also appear in the rate list below with their package name.</small></form>';
+        $h .= '<script>(function(){var t=document.getElementById("jns-pl-pkg-type");if(!t)return;var f=[document.getElementById("jns-pl-pkg-l"),document.getElementById("jns-pl-pkg-w"),document.getElementById("jns-pl-pkg-h")];function sync(){var o=t.options[t.selectedIndex];var d=o&&o.dataset?o.dataset.dims:null;f.forEach(function(el,i){if(!el)return;if(d){el.value=d.split(",")[i];el.readOnly=true;}else{el.readOnly=false;}});}t.addEventListener("change",sync);sync();})();</script>';
         if (!$quote || empty($quote['rates'])) {
             $h .= '<p style="margin:10px 0 0;color:#43586b">After you click <strong>Get Rates</strong>, the services, exact cost, and a big <strong>Buy &amp; Print Label</strong> button appear right here.</p>';
         }
@@ -2278,6 +2373,16 @@ class JnsPrintLabelsManager
                     (strpos($svc, 'ground') !== false || strpos($svc, 'home delivery') !== false);
                 if ($carrierHit && ($groundHit || strpos($chosenText, 'ground') === false)) { $selIdx = $i; break; }
             }
+            $quotedPkgType = (string)($quote['shipment']['packages'][0]['package_code'] ?? '');
+            if ($quotedPkgType !== '') {
+                $pkgMatch = null;
+                foreach ($rates as $i => $rate) {
+                    if ((string)($rate['package_type'] ?? '') !== $quotedPkgType) continue;
+                    if ((string)($rate['service_code'] ?? '') === 'usps_priority_mail') { $pkgMatch = $i; break; }
+                    if ($pkgMatch === null) $pkgMatch = $i;
+                }
+                if ($pkgMatch !== null) $selIdx = $pkgMatch;
+            }
             if (self::isPoBox($o)) {
                 // Never preselect UPS for a PO Box; prefer FedEx, then USPS.
                 $selSvcNow = strtolower((string)($rates[$selIdx]['service_type'] ?? ''));
@@ -2292,7 +2397,7 @@ class JnsPrintLabelsManager
                 }
             }
             $selAmt = number_format((float)($rates[$selIdx]['shipping_amount']['amount'] ?? 0), 2, '.', '');
-            $selSvc = (string)($rates[$selIdx]['service_type'] ?? $rates[$selIdx]['service_code'] ?? '');
+            $selSvc = self::rateDisplayName($rates[$selIdx]);
             $h .= '<p class="jns-pl-step">Step 2 — Pick a service, confirm cost, Buy &amp; Print</p>';
             $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="jns-pl-buy-form">';
             $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
@@ -2302,7 +2407,7 @@ class JnsPrintLabelsManager
             $h .= '<div class="jns-pl-rates">';
             foreach ($rates as $i => $rate) {
                 $amt = (float)($rate['shipping_amount']['amount'] ?? 0);
-                $svc = (string)($rate['service_type'] ?? $rate['service_code']);
+                $svc = self::rateDisplayName($rate);
                 $h .= '<label class="jns-pl-rate"><input type="radio" name="rate_id" value="' . self::e($rate['rate_id']) . '"' .
                     ($i === $selIdx ? ' checked' : '') . ' data-amount="' . number_format($amt, 2, '.', '') .
                     '" data-service="' . self::e($svc) . '" data-requires="' .
