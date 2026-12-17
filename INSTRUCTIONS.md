@@ -2,7 +2,7 @@
 
 ## Install
 1. Copy `JnsPrintLabels` into `zc_plugins/` (files at
-   `zc_plugins/JnsPrintLabels/v1.0.0/…`).
+   `zc_plugins/JnsPrintLabels/v1.0.1/…`).
 2. Admin > Modules > Plugin Manager > install **zenX Shipping Labels**.
 3. Tools > Shipping Labels: enter your ShipStation v2 API key (or it
    uses the zenX Shipping key if that plugin is installed), enter the
@@ -26,9 +26,9 @@ when present; package fields are always editable.
    then check packages / weight / dimensions.
 3. **Get Rates**, pick a service.
 4. Confirm the exact cost, tick "Yes, buy this label".
-5. **Buy & Print Label** — the PDF opens in a new tab; print it.
+5. **Buy & Print Label** — the 4x6 PDF opens in a new tab; preview it before printing. Print window: label printer, paper 4x6, scale Actual size / 100% (not "Fit to page"), or it prints big on one full sheet.
 - On Shipped/Completed/Delivered orders the label/freight creator (and Add Funds) is hidden — tracking, reprint, void/BOL only. A Superuser (profile 1) can override with **Create another label**.
-6. Tracking is saved on the panel. **Reprint** or **Void** anytime.
+6. Tracking is saved on the panel. **Preview label** (opens 4x6 PDF to check/print), **Reprint**, or **Void** anytime.
    "Mark order shipped" uses the shipped status ID from settings, or
    auto-detects a Shipped/Delivered status when left blank.
 
@@ -150,3 +150,5 @@ missing (the same slots Ty Package Tracker uses); the purge above
 deliberately leaves those columns and any tracking values in them, so
 order history is never destroyed - drop them manually only if you are
 sure nothing else uses them.
+
+**Print layout picker:** in the order panel (Buy & Print, Preview, Reprint) and in Tools > Shipping Labels settings, pick **4x6 label printer** (original label) or a **Letter** layout (centered / top center / top left) to print the 4x6 label at actual size on letter paper with a dashed cut guide. Print **Actual size / 100%**, **Fit to page OFF**. The choice is remembered.

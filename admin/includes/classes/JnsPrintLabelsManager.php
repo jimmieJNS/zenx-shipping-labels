@@ -344,6 +344,8 @@ class JnsPrintLabelsManager
                      'requires_funded' => true, 'balance' => $bal, 'primary' => true],
                     ['carrier_id' => 'demo-ups', 'name' => 'UPS (DEMO)', 'code' => 'ups',
                      'requires_funded' => true, 'balance' => $bal, 'primary' => false],
+                    ['carrier_id' => 'demo-fedex', 'name' => 'FedEx (DEMO)', 'code' => 'fedex',
+                     'requires_funded' => true, 'balance' => $bal, 'primary' => false],
                 ], 'error' => ''];
         }
         if (!$force && !empty($_SESSION['jns_pl_balance_cache']) &&
@@ -481,26 +483,39 @@ class JnsPrintLabelsManager
         $hasDims = false;
         $cols = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE 'products_length'");
         if (!$cols->EOF) $hasDims = true;
-        $hasFreightCols = false;
-        $fc = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE 'products_freightquote_class'");
-        if (!$fc->EOF) $hasFreightCols = true;
-        $freightClass = ''; $freightNmfc = ''; $units = 0;
+        // zenX freight fields first (zenx_freight_class/nmfc,
+        // zenx_protect_from_freezing, created by zenX Shipping);
+        // legacy FreightQuote columns are a read-only fallback.
+        $hasCol = static function ($name) use ($db) {
+            $r = $db->Execute("SHOW COLUMNS FROM " . TABLE_PRODUCTS . " LIKE '" . $name . "'");
+            return !$r->EOF;
+        };
+        $hasZenxFreight = $hasCol('zenx_freight_class');
+        $hasFreightCols = $hasCol('products_freightquote_class');
+        $freightClass = ''; $freightNmfc = ''; $units = 0; $protectFromFreezing = false;
+        $hasZenxFreeze = $hasCol('zenx_protect_from_freezing');
+        $hasFreezeCol = $hasCol('products_protect_from_freezing');
         $sql = "SELECT op.products_quantity, p.products_weight" .
             ($hasDims ? ", p.products_length, p.products_width, p.products_height" : "") .
+            ($hasZenxFreight ? ", p.zenx_freight_class, p.zenx_freight_nmfc" : "") .
             ($hasFreightCols ? ", p.products_freightquote_class, p.products_freightquote_nmfc" : "") .
+            ($hasZenxFreeze ? ", p.zenx_protect_from_freezing" : "") .
+            ($hasFreezeCol ? ", p.products_protect_from_freezing" : "") .
             " FROM " . TABLE_ORDERS_PRODUCTS . " op LEFT JOIN " . TABLE_PRODUCTS .
             " p ON p.products_id=op.products_id WHERE op.orders_id=" . (int)$oID;
         $pr = $db->Execute($sql);
         while (!$pr->EOF) {
             $units += (float)$pr->fields['products_quantity'];
-            if ($hasFreightCols) {
-                if ($freightClass === '' && trim((string)($pr->fields['products_freightquote_class'] ?? '')) !== '') {
-                    $freightClass = trim((string)$pr->fields['products_freightquote_class']);
-                }
-                if ($freightNmfc === '' && trim((string)($pr->fields['products_freightquote_nmfc'] ?? '')) !== '') {
-                    $freightNmfc = trim((string)$pr->fields['products_freightquote_nmfc']);
-                }
+            if ($freightClass === '') {
+                $freightClass = trim((string)($pr->fields['zenx_freight_class'] ?? ''))
+                    ?: trim((string)($pr->fields['products_freightquote_class'] ?? ''));
             }
+            if ($freightNmfc === '') {
+                $freightNmfc = trim((string)($pr->fields['zenx_freight_nmfc'] ?? ''))
+                    ?: trim((string)($pr->fields['products_freightquote_nmfc'] ?? ''));
+            }
+            if ((int)($pr->fields['zenx_protect_from_freezing'] ?? 0) === 1
+                || (int)($pr->fields['products_protect_from_freezing'] ?? 0) === 1) $protectFromFreezing = true;
             $weight += (float)($pr->fields['products_weight'] ?? 0) * (float)$pr->fields['products_quantity'];
             if ($hasDims) {
                 $dims[0] = max($dims[0], (float)($pr->fields['products_length'] ?? 0));
@@ -556,6 +571,7 @@ class JnsPrintLabelsManager
                     'pieces' => max(1, (int)ceil($units)),
                     'class' => $freightClass,
                     'nmfc' => $freightNmfc,
+                    'protect_from_freezing' => $protectFromFreezing,
                 ]];
     }
 
@@ -718,6 +734,18 @@ class JnsPrintLabelsManager
                 ['hold_at_terminal' => true]],
         ];
     }
+    /** Default freeze protection: flagged product + Oct-Apr + cold state (matches zenX Shipping defaults). */
+    private static function freezeDefault($data)
+    {
+        if (empty($data['freight']['protect_from_freezing'])) return false;
+        $today = date('m-d');
+        if (!($today >= '10-01' || $today <= '04-30')) return false;
+        $state = strtoupper(trim((string)($data['order']['delivery_state'] ?? '')));
+        // delivery_state may be a full name; normalizeState handles names/codes.
+        $state = self::normalizeState($state, 'US');
+        $cold = ['AK','CO','CT','DC','IA','ID','IL','IN','KS','KY','MA','MD','ME','MI','MN','MO','MT','ND','NE','NH','NJ','NM','NV','NY','OH','OR','PA','RI','SD','UT','VA','VT','WA','WI','WV','WY'];
+        return in_array($state, $cold, true);
+    }
     private static function freightFromPost($data)
     {
         $types = self::freightDeliveryTypes();
@@ -726,7 +754,7 @@ class JnsPrintLabelsManager
         $accessorials = [];
         foreach (['liftgate_delivery','inside_delivery','appointment_delivery','notify_before_delivery',
                   'hold_at_terminal','residential_delivery','construction_site_delivery',
-                  'liftgate_pickup','inside_pickup'] as $k) {
+                  'liftgate_pickup','inside_pickup','protection_from_cold'] as $k) {
             $accessorials[$k] = !empty($_POST['fr_acc_' . $k]);
         }
         $pallets = max(1, min(20, (int)($_POST['fr_pallets'] ?? 1)));
@@ -734,6 +762,9 @@ class JnsPrintLabelsManager
         $pieces = max(1, (int)($_POST['fr_pieces'] ?? 1));
         $description = trim((string)($_POST['fr_description'] ?? ''));
         if ($description === '') $description = 'Flooring / building materials';
+        if (!empty($accessorials['protection_from_cold']) && stripos($description, 'PROTECT FROM FREEZING') === false) {
+            $description .= ' - PROTECT FROM FREEZING';
+        }
         $commodity = [
             'description' => substr($description, 0, 200),
             'quantity' => max(1, (int)ceil($pieces / $pallets)),
@@ -784,6 +815,20 @@ class JnsPrintLabelsManager
     }
 
     /** Returns ['ok'=>bool,'message'=>str] or null. Streams PDF for reprint/buy-print. */
+    /** Is USPS Ground Advantage ticked in zenX Shipping > Services Offered? */
+    private static function groundAdvantageOffered()
+    {
+        global $db;
+        try {
+            $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
+                " WHERE configuration_key = 'MODULE_SHIPPING_ZENXSHIPPING_SERVICES' LIMIT 1");
+            if ($r->EOF) return true;
+            return strpos(strtolower((string)$r->fields['configuration_value']), 'usps_ground_advantage') !== false;
+        } catch (Throwable $e) {
+            return true;
+        }
+    }
+
     public static function handlePost($oID)
     {
         if (self::schemaExists() && !self::trackingSchemaReady()) self::ensureSchema();
@@ -898,6 +943,8 @@ class JnsPrintLabelsManager
                 $rates = [
                     ['rate_id' => 'demo-ups-ground', 'carrier_id' => 'demo-ups', 'service_code' => 'ups_ground',
                      'service_type' => 'UPS Ground (DEMO)', 'shipping_amount' => ['amount' => 12.34, 'currency' => 'USD'], 'delivery_days' => 3],
+                    ['rate_id' => 'demo-fedex-ground', 'carrier_id' => 'demo-fedex', 'service_code' => 'fedex_ground',
+                     'service_type' => 'FedEx Ground (DEMO)', 'shipping_amount' => ['amount' => 11.87, 'currency' => 'USD'], 'delivery_days' => 3],
                     ['rate_id' => 'demo-usps-ga', 'carrier_id' => 'demo-usps', 'service_code' => 'usps_ground_advantage',
                      'service_type' => 'USPS Ground Advantage (DEMO)', 'package_type' => 'package',
                      'shipping_amount' => ['amount' => 8.56, 'currency' => 'USD'], 'delivery_days' => 4],
@@ -930,6 +977,9 @@ class JnsPrintLabelsManager
                 $byService = [];
                 foreach ($rates as $rate) {
                     if (($rate['service_code'] ?? '') === 'usps_media_mail') continue;
+                    // Ground Advantage follows the zenX Shipping Services Offered setting:
+                    // unticked there (no boxes, Priority preferred) = hidden here too.
+                    if (($rate['service_code'] ?? '') === 'usps_ground_advantage' && !self::groundAdvantageOffered()) continue;
                     $total = 0.0;
                     foreach (['shipping_amount', 'insurance_amount', 'confirmation_amount', 'other_amount'] as $k) {
                         $total += (float)($rate[$k]['amount'] ?? 0);
@@ -1053,14 +1103,11 @@ class JnsPrintLabelsManager
                 $shipmentId = (string)($d['shipment_id'] ?? '');
                 $tracking = (string)($d['tracking_number'] ?? '');
                 $cost = (float)($d['shipment_cost']['amount'] ?? $cost);
-                $pdf = '';
-                $href = $d['label_download']['href'] ?? '';
-                if ($href !== '') {
-                    $ch = curl_init($href);
-                    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
-                        CURLOPT_HTTPHEADER => ['api-key: ' . self::apiKey()]]);
-                    $pdf = (string)curl_exec($ch);
-                    curl_close($ch);
+                $pdf = self::downloadLabelPdf((string)($d['label_download']['href'] ?? ''));
+                if ($pdf === '') {
+                    self::audit($oID, 0, 'label_pdf_download_failed',
+                        'Label ' . $labelId . ' tracking ' . $tracking .
+                        ' purchased but PDF download failed; Preview will retry from ShipStation.');
                 }
             }
             $carrierKey = self::carrierKey((string)($rate['service_type'] ?? $rate['service_code'] ?? ''),
@@ -1112,21 +1159,43 @@ class JnsPrintLabelsManager
                     (self::demoMode() ? ' (DEMO label)' : ''),
                     $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
             }
-            if ($pdf !== '' && !empty($_POST['print_now'])) self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
+            if ($pdf !== '' && !empty($_POST['print_now'])) {
+                $layout = self::resolvePrintLayout($_POST['print_layout'] ?? null);
+                self::streamPdf(self::applyPrintLayout($pdf, $layout),
+                    ($layout === '4x6' ? 'label-4x6-order-' : 'label-letter-order-') . $oID . '.pdf');
+            }
             return ['ok' => true, 'message' => 'Label purchased: ' . $svcName . ' $' .
                 number_format($cost, 2) . ' tracking ' . $tracking . '. Use Reprint to print.'];
         }
 
-        if ($action === 'reprint' || $action === 'void') {
+        if ($action === 'preview' || $action === 'reprint' || $action === 'void') {
             global $db;
             $rowId = (int)($_POST['label_row_id'] ?? 0);
             $r = $db->Execute("SELECT * FROM " . self::table('zenx_labels') . " WHERE id=" . $rowId . " AND orders_id=" . (int)$oID . " LIMIT 1");
             if ($r->EOF) return ['ok' => false, 'message' => 'Shipping Labels: label not found.'];
-            if ($action === 'reprint') {
+            if ($action === 'preview' || $action === 'reprint') {
                 $pdf = base64_decode((string)$r->fields['label_pdf']);
-                if ($pdf === '') return ['ok' => false, 'message' => 'Shipping Labels: no stored PDF for this label.'];
-                self::audit($oID, $rowId, 'reprint', (string)$r->fields['tracking_number']);
-                self::streamPdf($pdf, 'label-order-' . $oID . '.pdf');
+                if ($pdf === '' && !self::demoMode() &&
+                    strpos((string)$r->fields['label_id'], 'demo-') !== 0 &&
+                    (string)$r->fields['label_id'] !== '') {
+                    // Imported labels (bought on ShipStation website) may
+                    // have no stored PDF; fetch + store it now.
+                    $res = self::api('GET', '/v2/labels/' . urlencode((string)$r->fields['label_id']));
+                    if ($res['ok']) {
+                        $pdf = self::downloadLabelPdf((string)($res['data']['label_download']['href'] ?? ''));
+                        if ($pdf !== '') {
+                            $db->Execute("UPDATE " . self::table('zenx_labels') .
+                                " SET label_pdf='" . zen_db_input(base64_encode($pdf)) .
+                                "' WHERE id=" . $rowId);
+                            self::audit($oID, $rowId, 'label_pdf_fetched', (string)$r->fields['tracking_number']);
+                        }
+                    }
+                }
+                if ($pdf === '') return ['ok' => false, 'message' => 'Shipping Labels: no stored PDF for this label, and ShipStation did not return one. Print it from ShipStation.'];
+                $layout = self::resolvePrintLayout($_POST['print_layout'] ?? null);
+                self::audit($oID, $rowId, $action, (string)$r->fields['tracking_number'] . ' layout ' . $layout);
+                self::streamPdf(self::applyPrintLayout($pdf, $layout),
+                    ($layout === '4x6' ? 'label-4x6-order-' : 'label-letter-order-') . $oID . '.pdf');
             }
             // void
             if ($r->fields['status'] === 'voided') return ['ok' => false, 'message' => 'Shipping Labels: already voided.'];
@@ -1853,12 +1922,13 @@ class JnsPrintLabelsManager
                 ' on this API account. It may have been bought under a different account/carrier.'];
         }
         $lab = $labels[0];
+        $pdf = self::downloadLabelPdf((string)($lab['label_download']['href'] ?? ''));
         $service = (string)($lab['service_code'] ?? 'ShipStation label');
         $carrierKey = self::carrierKey($service . ' ' . (string)($lab['carrier_code'] ?? ''));
         $idem = 'import-' . substr(md5($tracking), 0, 24);
         $db->Execute("INSERT INTO " . self::table('zenx_labels') .
             " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status," .
-            "tracking_status,tracking_url,idempotency_key,admin_id,created_at) VALUES (" .
+            "tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
             (int)$oID . ",'" . zen_db_input((string)($lab['label_id'] ?? '')) . "','" .
             zen_db_input((string)($lab['shipment_id'] ?? '')) . "','" .
             zen_db_input((string)($lab['carrier_id'] ?? '')) . "','" . zen_db_input($carrierKey) . "','" .
@@ -1866,6 +1936,7 @@ class JnsPrintLabelsManager
             number_format((float)($lab['shipment_cost']['amount'] ?? 0), 2, '.', '') .
             ",'USD','" . (!empty($lab['voided']) ? 'voided' : 'purchased') . "','label_created','" .
             zen_db_input(self::trackingUrl($carrierKey, $tracking)) . "','" .
+            zen_db_input(base64_encode($pdf)) . "','" .
             zen_db_input($idem) . "'," . (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
         $rowId = (int)$db->Insert_ID();
         self::audit($oID, $rowId, 'tracking_import', $tracking . ' label ' . ($lab['label_id'] ?? ''));
@@ -2126,20 +2197,356 @@ class JnsPrintLabelsManager
         echo $pdf;
         exit;
     }
+
+    /** Print layouts for parcel labels. 4x6 = original ShipStation PDF
+     *  unchanged (label printer). Letter layouts embed the 4x6 label at
+     *  actual size (100%, never stretched) on an 8.5x11 page so it
+     *  aligns on letter paper; print Actual size / 100%, Fit OFF. */
+    public static function printLayouts()
+    {
+        return [
+            '4x6' => '4x6 label printer',
+            'letter_center' => 'Letter — centered',
+            'letter_top' => 'Letter — top center',
+            'letter_left' => 'Letter — top left',
+        ];
+    }
+    public static function currentPrintLayout()
+    {
+        $layout = self::setting('print_layout', '4x6');
+        return isset(self::printLayouts()[$layout]) ? $layout : '4x6';
+    }
+    /** Per-print choice from the panel; persists as the new default. */
+    private static function resolvePrintLayout($posted)
+    {
+        $layout = (string)($posted ?? '');
+        if ($layout !== '' && isset(self::printLayouts()[$layout])) {
+            if ($layout !== self::currentPrintLayout()) self::setSetting('print_layout', $layout);
+            return $layout;
+        }
+        return self::currentPrintLayout();
+    }
+    private static function printLayoutPicker()
+    {
+        $current = self::currentPrintLayout();
+        $h = '<label style="font-weight:normal">Print layout <select name="print_layout" class="jns-pl-print-layout">';
+        foreach (self::printLayouts() as $value => $label) {
+            $h .= '<option value="' . $value . '"' . ($value === $current ? ' selected' : '') . '>' .
+                self::e($label) . '</option>';
+        }
+        return $h . '</select></label>';
+    }
+    /** Apply a print layout to a label PDF. 4x6 (or any failure) returns
+     *  the original PDF untouched — a label must always print. */
+    public static function applyPrintLayout($pdf, $layout)
+    {
+        if ($layout === '4x6' || !isset(self::printLayouts()[$layout])) return $pdf;
+        $wrapped = self::embedLabelOnLetter($pdf, $layout);
+        return $wrapped !== '' ? $wrapped : $pdf;
+    }
+
+    /** Embed the first page of a label PDF at 100% on a Letter page.
+     *  Pure-PHP: copies the source objects (renumbered) and wraps the
+     *  page content in a Form XObject. Classic-xref PDFs only
+     *  (ShipStation/iText and the demo label); anything else returns ''
+     *  and the caller falls back to the original PDF. */
+    private static function embedLabelOnLetter($pdf, $layout)
+    {
+        if (strncmp((string)$pdf, '%PDF', 4) !== 0) return '';
+        if (!preg_match_all('/startxref\s*(\d+)/', $pdf, $m)) return '';
+        $pos = (int)end($m[1]);
+        $offsets = [];
+        $rootRef = 0;
+        $guard = 0;
+        while ($pos > 0 && $guard++ < 10) {
+            if (substr($pdf, $pos, 4) !== 'xref') return ''; // xref stream: unsupported
+            $trailerPos = strpos($pdf, 'trailer', $pos);
+            if ($trailerPos === false) return '';
+            $section = substr($pdf, $pos, $trailerPos - $pos);
+            if (preg_match_all('/^(\d+)\s+(\d+)\s*$/m', $section, $subs, PREG_OFFSET_CAPTURE)) {
+                foreach ($subs[0] as $i => $whole) {
+                    $first = (int)$subs[1][$i][0];
+                    $count = (int)$subs[2][$i][0];
+                    $rest = substr($section, $whole[1] + strlen($whole[0]));
+                    if (preg_match_all('/(\d{10})\s+(\d{5})\s+([nf])/', $rest, $entries)) {
+                        for ($k = 0; $k < $count && $k < count($entries[0]); $k++) {
+                            if ($entries[3][$k] === 'n' && !isset($offsets[$first + $k])) {
+                                $offsets[$first + $k] = (int)$entries[1][$k];
+                            }
+                        }
+                    }
+                }
+            }
+            $trailer = substr($pdf, $trailerPos, 1024);
+            if (strpos($trailer, '/Encrypt') !== false) return '';
+            if ($rootRef === 0 && preg_match('/\/Root\s+(\d+)\s+\d+\s+R/', $trailer, $rm)) {
+                $rootRef = (int)$rm[1];
+            }
+            $pos = preg_match('/\/Prev\s+(\d+)/', $trailer, $pm) ? (int)$pm[1] : 0;
+        }
+        if (!$offsets || $rootRef === 0) return '';
+
+        // Parse every in-use object: dict part + optional stream bytes.
+        $sortedOffsets = array_values($offsets);
+        sort($sortedOffsets);
+        $objects = [];
+        foreach ($offsets as $num => $off) {
+            if (!preg_match('/\G' . $num . '\s+\d+\s+obj\b/', $pdf, $om, 0, $off)) continue;
+            $bodyStart = $off + strlen($om[0]);
+            $end = count($sortedOffsets);
+            $regionEnd = strlen($pdf);
+            foreach ($sortedOffsets as $so) {
+                if ($so > $off) { $regionEnd = $so; break; }
+            }
+            $region = substr($pdf, $bodyStart, $regionEnd - $bodyStart);
+            $stream = null;
+            $dict = $region;
+            if (preg_match('/\bstream(\r\n|\n|\r)/', $region, $sm, PREG_OFFSET_CAPTURE)) {
+                $dict = substr($region, 0, $sm[0][1]);
+                $dataStart = $sm[0][1] + strlen($sm[0][0]);
+                if (preg_match('/\/Length\s+(\d+)(?!\s+\d+\s+R)/', $dict, $lm)) {
+                    $stream = substr($region, $dataStart, (int)$lm[1]);
+                } else {
+                    $endStream = strpos($region, 'endstream', $dataStart);
+                    if ($endStream === false) return '';
+                    $stream = rtrim(substr($region, $dataStart, $endStream - $dataStart), "\r\n");
+                }
+            } else {
+                $endObj = strpos($region, 'endobj');
+                if ($endObj !== false) $dict = substr($region, 0, $endObj);
+            }
+            $objects[$num] = ['dict' => trim($dict), 'stream' => $stream];
+        }
+        if (!isset($objects[$rootRef])) return '';
+        if (!preg_match('/\/Pages\s+(\d+)\s+\d+\s+R/', $objects[$rootRef]['dict'], $pm)) return '';
+
+        // Walk to the first page, inheriting MediaBox/Resources/Rotate.
+        $inherited = [];
+        $nodeRef = (int)$pm[1];
+        $page = null;
+        $guard = 0;
+        while ($guard++ < 20) {
+            if (!isset($objects[$nodeRef])) return '';
+            $dict = $objects[$nodeRef]['dict'];
+            foreach (['MediaBox', 'CropBox', 'Resources', 'Rotate'] as $key) {
+                if (!isset($inherited[$key])) {
+                    $val = self::pdfDictValue($dict, $key);
+                    if ($val !== null) $inherited[$key] = $val;
+                }
+            }
+            if (preg_match('/\/Type\s*\/Page(?![a-zA-Z])/', $dict)) { $page = $objects[$nodeRef]; break; }
+            if (!preg_match('/\/Kids\s*\[\s*(\d+)\s+\d+\s+R/', $dict, $km)) return '';
+            $nodeRef = (int)$km[1];
+        }
+        if ($page === null) return '';
+        $box = null;
+        foreach (['CropBox', 'MediaBox'] as $key) {
+            if (isset($inherited[$key]) &&
+                preg_match('/\[\s*(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s*\]/', $inherited[$key], $bm)) {
+                $box = [(float)$bm[1], (float)$bm[2], (float)$bm[3], (float)$bm[4]];
+                break;
+            }
+        }
+        if ($box === null) return '';
+        list($minX, $minY, $maxX, $maxY) = $box;
+        $w = $maxX - $minX;
+        $hgt = $maxY - $minY;
+        if ($w <= 0 || $hgt <= 0 || $w > 612 || $hgt > 792) return '';
+        $rotate = isset($inherited['Rotate']) ? ((int)$inherited['Rotate'] % 360 + 360) % 360 : 0;
+
+        // Page content stream(s), decoded.
+        $contentsVal = self::pdfDictValue($page['dict'], 'Contents');
+        if ($contentsVal === null) return '';
+        preg_match_all('/(\d+)\s+\d+\s+R/', $contentsVal, $cm);
+        if (!$cm[1]) return '';
+        $content = '';
+        foreach ($cm[1] as $ref) {
+            $ref = (int)$ref;
+            if (!isset($objects[$ref]) || $objects[$ref]['stream'] === null) return '';
+            $bytes = $objects[$ref]['stream'];
+            if (strpos($objects[$ref]['dict'], '/FlateDecode') !== false) {
+                $decoded = @gzuncompress($bytes);
+                if ($decoded === false) return '';
+                $bytes = $decoded;
+            } elseif (preg_match('/\/Filter\s*\/(\w+)/', $objects[$ref]['dict'])) {
+                return ''; // unknown filter
+            }
+            $content .= $bytes . "\n";
+        }
+
+        // Position on Letter (612x792), label at actual size.
+        $effW = ($rotate === 90 || $rotate === 270) ? $hgt : $w;
+        $effH = ($rotate === 90 || $rotate === 270) ? $w : $hgt;
+        if ($layout === 'letter_center') {
+            $x = (612 - $effW) / 2;
+            $y = (792 - $effH) / 2;
+        } elseif ($layout === 'letter_top') {
+            $x = (612 - $effW) / 2;
+            $y = 792 - $effH - 36;
+        } else { // letter_left
+            $x = 36;
+            $y = 792 - $effH - 36;
+        }
+        $num = static function ($v) {
+            $s = rtrim(rtrim(number_format((float)$v, 2, '.', ''), '0'), '.');
+            return $s === '-0' || $s === '' ? '0' : $s;
+        };
+        if ($rotate === 90) {
+            $matrix = '0 -1 1 0 ' . $num($x - $minY) . ' ' . $num($y + $w + $minX);
+        } elseif ($rotate === 180) {
+            $matrix = '-1 0 0 -1 ' . $num($x + $w + $minX) . ' ' . $num($y + $hgt + $minY);
+        } elseif ($rotate === 270) {
+            $matrix = '0 1 -1 0 ' . $num($x + $hgt + $minY) . ' ' . $num($y - $minX);
+        } else {
+            $matrix = '1 0 0 1 ' . $num($x - $minX) . ' ' . $num($y - $minY);
+        }
+
+        // Copy source objects renumbered, then add form/page/catalog.
+        $shift = max(array_keys($objects)) + 10;
+        $renumber = static function ($dict) use ($shift) {
+            return preg_replace_callback(
+                '/(<<|>>|\((?:\\\\.|[^()\\\\])*\)|<[0-9A-Fa-f\s]*>|\b(\d+)\s+(\d+)\s+R\b)/',
+                static function ($mm) use ($shift) {
+                    if (isset($mm[2]) && $mm[2] !== '') {
+                        return ((int)$mm[2] + $shift) . ' ' . $mm[3] . ' R';
+                    }
+                    return $mm[0];
+                },
+                $dict
+            );
+        };
+        $out = [];
+        foreach ($objects as $num2 => $obj) {
+            $body = $renumber($obj['dict']);
+            if ($obj['stream'] !== null) {
+                $body .= "\nstream\n" . $obj['stream'] . "\nendstream";
+            }
+            $out[$num2 + $shift] = $body;
+        }
+        $resources = $inherited['Resources'] ?? '<< /ProcSet [/PDF /Text /ImageB /ImageC /ImageI] >>';
+        $formStream = gzcompress($content);
+        $formNum = $shift + max(array_keys($objects)) + 1;
+        $out[$formNum] = '<< /Type /XObject /Subtype /Form /BBox [' .
+            $num($minX) . ' ' . $num($minY) . ' ' . $num($maxX) . ' ' . $num($maxY) .
+            '] /Matrix [1 0 0 1 0 0] /Resources ' . $renumber($resources) .
+            ' /Filter /FlateDecode /Length ' . strlen($formStream) . " >>\nstream\n" .
+            $formStream . "\nendstream";
+        $pageContent = 'q 0.75 g 0.5 w [4 4] 0 d ' . $num($x) . ' ' . $num($y) . ' ' .
+            $num($effW) . ' ' . $num($effH) . ' re S Q' .
+            ' q ' . $matrix . ' cm /ZenxLabel Do Q';
+        $pageStream = gzcompress($pageContent);
+        $contentNum = $formNum + 1;
+        $out[$contentNum] = '<< /Filter /FlateDecode /Length ' . strlen($pageStream) .
+            " >>\nstream\n" . $pageStream . "\nendstream";
+        $pageNum = $contentNum + 1;
+        $out[$pageNum] = '<< /Type /Page /Parent ' . ($pageNum + 1) . ' 0 R' .
+            ' /MediaBox [0 0 612 792] /Contents ' . $contentNum . ' 0 R' .
+            ' /Resources << /XObject << /ZenxLabel ' . $formNum . ' 0 R >>' .
+            ' /ProcSet [/PDF /Text /ImageB /ImageC /ImageI] >> >>';
+        $pagesNum = $pageNum + 1;
+        $out[$pagesNum] = '<< /Type /Pages /Kids [' . $pageNum . ' 0 R] /Count 1 >>';
+        $catalogNum = $pagesNum + 1;
+        $out[$catalogNum] = '<< /Type /Catalog /Pages ' . $pagesNum . ' 0 R >>';
+
+        ksort($out);
+        $pdfOut = "%PDF-1.4\n%\xe2\xe3\xcf\xd3\n";
+        $newOffsets = [];
+        foreach ($out as $num2 => $body) {
+            $newOffsets[$num2] = strlen($pdfOut);
+            $pdfOut .= $num2 . " 0 obj\n" . $body . "\nendobj\n";
+        }
+        $xrefPos = strlen($pdfOut);
+        $size = $catalogNum + 1;
+        $pdfOut .= "xref\n0 " . $size . "\n0000000000 65535 f \n";
+        for ($i = 1; $i < $size; $i++) {
+            $pdfOut .= isset($newOffsets[$i])
+                ? sprintf("%010d 00000 n \n", $newOffsets[$i])
+                : "0000000000 65535 f \n";
+        }
+        $pdfOut .= "trailer\n<< /Size " . $size . " /Root " . $catalogNum .
+            " 0 R >>\nstartxref\n" . $xrefPos . "\n%%EOF";
+        return $pdfOut;
+    }
+
+    /** Raw value of a dict key: [array], <<dict>>, ref, number or name. */
+    private static function pdfDictValue($dict, $key)
+    {
+        if (!preg_match('/\/' . $key . '(?![a-zA-Z0-9])\s*/', $dict, $m, PREG_OFFSET_CAPTURE)) return null;
+        $rest = substr($dict, $m[0][1] + strlen($m[0][0]));
+        if (strncmp($rest, '<<', 2) === 0) {
+            $depth = 0;
+            $len = strlen($rest);
+            for ($i = 0; $i < $len - 1; $i++) {
+                if ($rest[$i] === '<' && $rest[$i + 1] === '<') { $depth++; $i++; }
+                elseif ($rest[$i] === '>' && $rest[$i + 1] === '>') {
+                    $depth--; $i++;
+                    if ($depth === 0) return substr($rest, 0, $i + 1);
+                }
+            }
+            return null;
+        }
+        if ($rest !== '' && $rest[0] === '[') {
+            $depth = 0;
+            $len = strlen($rest);
+            for ($i = 0; $i < $len; $i++) {
+                if ($rest[$i] === '[') $depth++;
+                elseif ($rest[$i] === ']') {
+                    $depth--;
+                    if ($depth === 0) return substr($rest, 0, $i + 1);
+                }
+            }
+            return null;
+        }
+        if (preg_match('/^(\d+\s+\d+\s+R|-?[\d.]+|\/\w+)/', $rest, $vm)) return $vm[1];
+        return null;
+    }
+    /** Download a ShipStation label PDF; '' unless a real PDF came back. */
+    private static function downloadLabelPdf($href)
+    {
+        $href = trim((string)$href);
+        if ($href === '') return '';
+        $ch = curl_init($href);
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
+            CURLOPT_HTTPHEADER => ['api-key: ' . self::apiKey()]]);
+        $pdf = (string)curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        return ($code >= 200 && $code < 300 && strncmp($pdf, '%PDF', 4) === 0) ? $pdf : '';
+    }
+
     private static function demoPdf($oID, $service, $tracking)
     {
-        $text = 'DEMO LABEL - NOT VALID FOR SHIPPING';
-        $lines = [$text, 'Order ' . $oID, $service, 'Tracking ' . $tracking];
-        $content = "BT /F1 16 Tf 40 720 Td";
-        foreach ($lines as $i => $line) {
-            $esc = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $line);
-            $content .= ($i ? ' 0 -28 Td' : '') . " ($esc) Tj";
+        // True 4x6 portrait (288x432pt), same geometry as real
+        // ShipStation labels, so demo prints align like real ones.
+        $esc = static function ($t) {
+            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$t);
+        };
+        $lines = [
+            [20, 'SAMPLE / DEMO LABEL'],
+            [13, 'NOT VALID FOR SHIPPING'],
+            [13, 'Order ' . $oID],
+            [12, $service],
+            [12, 'Tracking ' . $tracking],
+        ];
+        $content = '0.85 g 18 18 252 396 re S 0 g'; // margin guide box
+        $y = 392;
+        foreach ($lines as $line) {
+            $content .= ' BT /F1 ' . $line[0] . ' Tf 28 ' . $y . ' Td (' . $esc($line[1]) . ') Tj ET';
+            $y -= ($line[0] + 14);
         }
-        $content .= ' ET';
+        // Barcode mock: deterministic bars from the tracking string.
+        $x = 44; $seed = md5((string)$tracking);
+        for ($i = 0; $i < 48 && $x < 240; $i++) {
+            $w = 1 + (hexdec($seed[$i % 32]) % 3);
+            if ($i % 2 === 0) $content .= ' ' . $x . ' 120 ' . $w . ' 90 re f';
+            $x += $w + 2;
+        }
+        $content .= ' BT /F1 11 Tf 28 96 Td (' . $esc($tracking) . ') Tj ET';
+        $content .= ' BT /F1 10 Tf 28 44 Td (Print: 4x6 portrait, Actual size 100%, Fit OFF) Tj ET';
         $objs = [];
         $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
         $objs[] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
-        $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 432 288] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>';
+        $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 288 432] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>';
         $objs[] = '<< /Length ' . strlen($content) . " >>\nstream\n" . $content . "\nendstream";
         $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
         $pdf = "%PDF-1.4\n"; $offsets = [];
@@ -2423,6 +2830,7 @@ class JnsPrintLabelsManager
             $h .= '<label><input type="checkbox" name="confirm_cost" id="jns-pl-confirm" value="1"> Yes, buy this label</label>';
             $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark order shipped</label>';
             $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking to customer</label>';
+            $h .= self::printLayoutPicker();
             $selRate = $rates[$selIdx];
             $selLow = !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
                 $selRate['_balance'] !== null && (float)$selRate['_balance'] < (float)$selAmt;
@@ -2431,7 +2839,7 @@ class JnsPrintLabelsManager
                     ' is below this label cost $' . number_format((float)$selAmt, 2) . '. Add funds above, then buy.' : '') . '</div>';
             $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-buy-btn" disabled>Buy &amp; Print Label — $' . $selAmt . '</button>';
             $h .= '</div>';
-            $h .= '<p style="margin:8px 0 0;color:#43586b">Tick <strong>“Yes, buy this label”</strong> to enable the green button. The label PDF opens in a new tab to print. Selected: <strong id="jns-pl-sel-svc">' . self::e($selSvc) . '</strong></p>';
+            $h .= '<p style="margin:8px 0 0;color:#43586b">Tick <strong>“Yes, buy this label”</strong> to enable the green button. The label PDF opens in a new tab — preview it there before printing. <strong>Print layout:</strong> 4x6 for a label printer, or a Letter layout to print the 4x6 label at actual size on letter paper (centered / top center / top left, dashed cut guide). Either way print <strong>Actual size / 100%</strong>, <strong>Fit to page OFF</strong>. Selected: <strong id="jns-pl-sel-svc">' . self::e($selSvc) . '</strong></p>';
             if (!empty($quote['errors'])) {
                 $h .= '<p style="margin:8px 0 0;color:#8a5a00;font-size:13px">Some carriers could not quote: ' .
                     self::e(implode(' ', array_slice($quote['errors'], 0, 3))) . '</p>';
@@ -2452,7 +2860,8 @@ class JnsPrintLabelsManager
                 (trim((string)($o['delivery_company'] ?? '')) !== '' ? 'commercial_no_dock' : 'residential');
             $frAcc = $frQuote['freight']['accessorials'] ??
                 (self::freightDeliveryTypes()[$frDelivery][2] + ['inside_delivery' => false,
-                    'appointment_delivery' => false, 'liftgate_pickup' => false, 'inside_pickup' => false]);
+                    'appointment_delivery' => false, 'liftgate_pickup' => false, 'inside_pickup' => false,
+                    'protection_from_cold' => self::freezeDefault($data)]);
             $frVal = static function ($key, $fallback) use ($frForm) {
                 return $frForm[$key] ?? $fallback;
             };
@@ -2490,7 +2899,7 @@ class JnsPrintLabelsManager
                 'appointment_delivery' => 'Appointment', 'notify_before_delivery' => 'Notify before delivery',
                 'hold_at_terminal' => 'Hold at terminal', 'residential_delivery' => 'Residential',
                 'construction_site_delivery' => 'Construction site', 'liftgate_pickup' => 'Liftgate pickup',
-                'inside_pickup' => 'Inside pickup'];
+                'inside_pickup' => 'Inside pickup', 'protection_from_cold' => 'Protect from freezing'];
             foreach ($accLabels as $k => $label) {
                 $h .= '<label><input type="checkbox" name="fr_acc_' . $k . '" value="1"' .
                     (!empty($frAcc[$k]) ? ' checked' : '') . '> ' . $label . '</label> ';
@@ -2540,6 +2949,15 @@ class JnsPrintLabelsManager
             $fr = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
                 " WHERE orders_id=" . (int)$oID . " ORDER BY id DESC");
             while (!$fr->EOF) { $freightRows[] = $fr->fields; $fr->MoveNext(); }
+            // Hide cancelled freight bookings from the panel (record kept in DB/audit).
+            $cancelledFreightCount = 0;
+            $freightRows = array_values(array_filter($freightRows, static function ($row) use (&$cancelledFreightCount) {
+                if (($row['status'] ?? '') === 'cancelled') {
+                    $cancelledFreightCount++;
+                    return false;
+                }
+                return true;
+            }));
             if ($freightRows) {
                 $h .= '<h4>Freight shipments for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Carrier</th><th>BOL</th><th>PRO</th><th>Pickup</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
                 foreach ($freightRows as $row) {
@@ -2567,6 +2985,15 @@ class JnsPrintLabelsManager
                     $h .= '</div></td></tr>';
                 }
                 $h .= '</tbody></table>';
+                if ($cancelledFreightCount > 0) {
+                    $h .= '<p style="margin:4px 0;color:#6b7a89"><small>' . $cancelledFreightCount .
+                        ' cancelled freight booking' . ($cancelledFreightCount === 1 ? '' : 's') .
+                        ' hidden (kept in audit history).</small></p>';
+                }
+            } elseif ($cancelledFreightCount > 0) {
+                $h .= '<p style="margin:4px 0;color:#6b7a89"><small>' . $cancelledFreightCount .
+                    ' cancelled freight booking' . ($cancelledFreightCount === 1 ? '' : 's') .
+                    ' hidden (kept in audit history).</small></p>';
             }
         }
 
@@ -2585,6 +3012,7 @@ class JnsPrintLabelsManager
             'status updates by poll/webhook and Delivered moves the order to Delivered. ' .
             'Old Ty Package Tracker history still displays after Ty is disabled.</p>';
         if ($labels) {
+            $h .= '<p style="margin:8px 0;padding:8px 10px;background:#fff8e6;border:1px solid #e6c87a;border-radius:6px;color:#5c4a12"><strong>Printing a label:</strong> pick a <strong>Print layout</strong>, then Preview/Reprint. <strong>4x6 label printer</strong> = original label. <strong>Letter</strong> layouts put the 4x6 label at actual size on letter paper — centered, top center, or top left — with a dashed cut guide. Print <strong>Actual size / 100%</strong>, <strong>Fit to page OFF</strong>, or it will stretch and misalign. Your layout choice is remembered.</p>';
             $h .= '<table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Tracking status</th><th>ETA</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
             foreach ($labels as $lab) {
                 $labKey = (string)($lab['carrier_code'] ?? self::carrierKey($lab['service'] ?? ''));
@@ -2605,9 +3033,16 @@ class JnsPrintLabelsManager
                     '</td><td class="jns-pl-action-cell"><div class="jns-pl-actions">';
                 $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
+                    '<input type="hidden" name="jns_pl_action" value="preview">' .
+                    '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
+                    self::printLayoutPicker() .
+                    ' <button type="submit" class="btn btn-info btn-xs">Preview label</button></form> ';
+                $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
+                    '<input type="hidden" name="securityToken" value="' . $token . '">' .
                     '<input type="hidden" name="jns_pl_action" value="reprint">' .
                     '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
-                    '<button type="submit" class="btn btn-default btn-xs">Reprint</button></form> ';
+                    self::printLayoutPicker() .
+                    ' <button type="submit" class="btn btn-default btn-xs">Reprint</button></form> ';
                 if ($lab['status'] !== 'voided') {
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
@@ -2629,6 +3064,8 @@ class JnsPrintLabelsManager
             }
             $h .= '</tbody></table>';
         }
+        // Keep every Print layout picker in the panel in sync.
+        $h .= '<script>(function(){var s=document.querySelectorAll("#zenx-print-labels .jns-pl-print-layout");s.forEach(function(el){el.addEventListener("change",function(){s.forEach(function(o){o.value=el.value;});});});})();</script>';
         $h .= '</div>';
         return $h;
     }

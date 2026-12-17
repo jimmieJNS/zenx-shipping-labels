@@ -23,10 +23,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         zen_redirect(zen_href_link(FILENAME_JNS_PRINT_LABELS));
     }
     $fields = ['allowed_profiles','ship_from_name','ship_from_phone','ship_from_street','ship_from_city',
-        'ship_from_state','ship_from_postcode','ship_from_country','label_format','label_layout','shipped_status_id',
+        'ship_from_state','ship_from_postcode','ship_from_country','label_format','label_layout','print_layout','shipped_status_id',
         'low_balance_threshold','shipstation_funds_url','freight_provider_account_id','freight_default_class','freight_ready_time','freight_close_time',
         'delivered_status_id','tracking_poll_minutes','store_url'];
     foreach ($fields as $f) JnsPrintLabelsManager::setSetting($f, trim((string)($_POST[$f] ?? '')));
+    if (!isset(JnsPrintLabelsManager::printLayouts()[(string)($_POST['print_layout'] ?? '')])) {
+        JnsPrintLabelsManager::setSetting('print_layout', '4x6');
+    }
     $apiKeyIn = trim((string)($_POST['shipstation_api_key'] ?? ''));
     if ($apiKeyIn !== '') JnsPrintLabelsManager::setSetting('shipstation_api_key', $apiKeyIn);
     if (!empty($_POST['clear_api_key'])) JnsPrintLabelsManager::setSetting('shipstation_api_key', '');
@@ -68,7 +71,12 @@ Enter your ShipStation v2 API key below, or it will use the key from zenX Shippi
 <label>Postcode <input type="text" name="ship_from_postcode" size="10" value="<?php echo $val('ship_from_postcode'); ?>"></label>
 <label>Country <input type="text" name="ship_from_country" size="4" value="<?php echo $val('ship_from_country','US'); ?>"></label></p>
 <p><label>Label format <input type="text" name="label_format" size="8" value="<?php echo $val('label_format','pdf'); ?>"></label>
-<label>Layout <input type="text" name="label_layout" size="8" value="<?php echo $val('label_layout','4x6'); ?>"></label>
+<label>ShipStation label layout <input type="text" name="label_layout" size="8" value="<?php echo $val('label_layout','4x6'); ?>"></label>
+<label>Print layout <select name="print_layout">
+<?php foreach (JnsPrintLabelsManager::printLayouts() as $plValue => $plLabel) { ?>
+<option value="<?php echo jpl_e($plValue); ?>"<?php echo JnsPrintLabelsManager::currentPrintLayout() === $plValue ? ' selected' : ''; ?>><?php echo jpl_e($plLabel); ?></option>
+<?php } ?>
+</select></label> <small>Letter layouts print the 4x6 label at actual size on letter paper (Actual size / 100%, Fit OFF). Can also be picked per print in the order panel; the choice is remembered.</small>
 <label>Shipped status ID (blank = auto-detect) <input type="text" name="shipped_status_id" size="4" value="<?php echo $val('shipped_status_id',''); ?>"></label></p>
 <h3>ShipStation Balance</h3>
 <p>The order panel shows the ShipStation Balance, warns when it is below the

@@ -10,7 +10,7 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 - Package count, weight and dimensions (prefilled from the order when
   package/product dimension data exists; editable either way)
 - Live rate quote, pick a service, confirm the exact cost, then buy
-- PDF label opens for printing; stored for reprint
+- 4x6 PDF label opens for preview/printing (label printer, 4x6, Actual size 100%); stored for preview/reprint
 - Tracking number, carrier, service and cost saved on the order panel
 - On Shipped/Completed/Delivered orders the label/freight creator (and Add Funds) is hidden — tracking, reprint, void/BOL only. A Superuser (profile 1) can override with **Create another label**.
 - Optional mark-as-shipped (status auto-detected, or set your own ID)
@@ -36,7 +36,7 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 ## Install
 
 1. Copy the `JnsPrintLabels` folder from the zip into `zc_plugins/`
-   (so the files sit at `zc_plugins/JnsPrintLabels/v1.0.0/…`).
+   (so the files sit at `zc_plugins/JnsPrintLabels/v1.0.1/…`).
 2. Admin > Modules > Plugin Manager > install **zenX Shipping Labels**.
 3. Tools > Shipping Labels: enter your ShipStation v2 API key and
    ship-from address, check allowed admin profiles.
@@ -54,7 +54,7 @@ pick the **Package type** (My box / package, or a USPS Flat Rate
    packages/weight/dimensions, **Get Rates**, pick a service
    (Flat Rate variants are listed with their package name),
 confirm the exact cost, tick “Yes, buy this label”, then
-**Buy & Print Label**. Tracking is saved; **Reprint**/**Void** anytime.
+**Buy & Print Label**. Tracking is saved; **Preview label**/**Reprint**/**Void** anytime.
 
 ## Freight (LTL) booking
 
