@@ -10,9 +10,12 @@
  * history rows keep displaying after Ty is disabled.
  * @license GNU General Public License v2.0
  */
-class JnsPrintLabelsManager
+class ZenxPrintLabelsManager
 {
     const API_BASE = 'https://api.shipstation.com';
+    /** Set only by apiQuote()/apiBuy() after the caller (zenX Store
+     *  Manager token API) has authenticated. Never set from request data. */
+    private static $apiActor = null;
 
     private static function table($name)
     {
@@ -210,8 +213,14 @@ class JnsPrintLabelsManager
     }
     public static function demoMode() { return self::setting('demo_mode', '0') === '1'; }
 
+    private static function actorId()
+    {
+        if (self::$apiActor !== null) return (int)(self::$apiActor['id'] ?? 0);
+        return (int)($_SESSION['admin_id'] ?? 0);
+    }
     private static function adminProfile()
     {
+        if (self::$apiActor !== null) return 1;
         global $db;
         if (!defined('TABLE_ADMIN')) return 0;
         $id = (int)($_SESSION['admin_id'] ?? 0);
@@ -221,6 +230,7 @@ class JnsPrintLabelsManager
     }
     public static function allowed()
     {
+        if (self::$apiActor !== null) return true;
         $profiles = array_filter(array_map('intval', explode(',', self::setting('allowed_profiles', '1'))));
         $profile = self::adminProfile();
         return $profile === 1 || in_array($profile, $profiles, true);
@@ -242,17 +252,43 @@ class JnsPrintLabelsManager
         $shipId = (int)self::setting('shipped_status_id', '');
         return $shipId > 0 && (int)($order['orders_status'] ?? 0) === $shipId && $name === '';
     }
+    /**
+     * Payment hold: zenX Check Payment orders sitting in the Awaiting
+     * Check Payment status must not ship until staff receive the signed
+     * form and payment clears, then move the order out of that status.
+     * Returns the hold reason, or '' when the order may ship.
+     */
+    public static function paymentHoldReason(array $order)
+    {
+        if ((string)($order['payment_module_code'] ?? '') !== 'zenx_check') return '';
+        $statusId = (int)($order['orders_status'] ?? 0);
+        $holdId = defined('MODULE_PAYMENT_ZENX_CHECK_ORDER_STATUS_ID')
+            ? (int)MODULE_PAYMENT_ZENX_CHECK_ORDER_STATUS_ID : 0;
+        $name = self::orderStatusName($statusId);
+        if (($holdId > 0 && $statusId === $holdId)
+            || strcasecmp($name, 'Awaiting Check Payment') === 0) {
+            return 'DO NOT SHIP - Awaiting signed check authorization form and cleared payment. '
+                . 'Move the order out of Awaiting Check Payment only after the form is received and payment clears.';
+        }
+        return '';
+    }
     /** Superuser (profile 1) override to create another label on a shipped order. */
     public static function creatorOverride($oID)
     {
-        return self::adminProfile() === 1 && !empty($_SESSION['jns_pl_creator_override_' . (int)$oID]);
+        return self::adminProfile() === 1 && !empty($_SESSION['zenx_pl_creator_override_' . (int)$oID]);
     }
     public static function creatorHidden($oID, array $order)
     {
+        // A payment hold is never Superuser-overridable from here.
+        if (self::paymentHoldReason($order) !== '') return true;
         return self::isShippedOrder($order) && !self::creatorOverride($oID);
     }
     private static function adminName()
     {
+        if (self::$apiActor !== null) {
+            $n = trim((string)(self::$apiActor['name'] ?? ''));
+            return $n !== '' ? $n : 'Store Manager API';
+        }
         global $db;
         if (!defined('TABLE_ADMIN')) return 'system';
         $id = (int)($_SESSION['admin_id'] ?? 0);
@@ -264,7 +300,7 @@ class JnsPrintLabelsManager
     {
         global $db;
         $db->Execute("INSERT INTO " . self::table('zenx_labels_audit') . " (orders_id,label_row_id,admin_id,admin_name,action,detail,created_at) VALUES (" .
-            (int)$oID . "," . (int)$rowId . "," . (int)($_SESSION['admin_id'] ?? 0) . ",'" .
+            (int)$oID . "," . (int)$rowId . "," . self::actorId() . ",'" .
             zen_db_input(self::adminName()) . "','" . zen_db_input($action) . "','" .
             zen_db_input(substr($detail, 0, 512)) . "',NOW())");
     }
@@ -283,7 +319,7 @@ class JnsPrintLabelsManager
         if ($own !== '') return $own;
         // zenX Shipping settings (renamed from SHIPSTATION_RATES_*;
         // legacy key kept as fallback for unmigrated stores).
-        foreach (['MODULE_SHIPPING_ZENXSHIPPING_V2_API_KEY', 'MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY'] as $const) {
+        foreach (['MODULE_SHIPPING_ZENXSHIPPING_V2_API_KEY', 'MODULE_SHIPPING_ZENXELITESHIPPER_SHIPSTATION_API_KEY', 'MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY'] as $const) {
             if (defined($const) && constant($const) !== '') {
                 return constant($const);
             }
@@ -291,6 +327,7 @@ class JnsPrintLabelsManager
         global $db;
         $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
             " WHERE configuration_key IN ('MODULE_SHIPPING_ZENXSHIPPING_V2_API_KEY'," .
+            " 'MODULE_SHIPPING_ZENXELITESHIPPER_SHIPSTATION_API_KEY'," .
             " 'MODULE_SHIPPING_SHIPSTATION_RATES_V2_API_KEY')" .
             " ORDER BY configuration_key LIKE 'MODULE_SHIPPING_ZENXSHIPPING_%' DESC LIMIT 1");
         return $r->EOF ? '' : (string)$r->fields['configuration_value'];
@@ -299,7 +336,7 @@ class JnsPrintLabelsManager
     private static function api($method, $path, $payload = null)
     {
         $key = self::apiKey();
-        if ($key === '') return ['ok' => false, 'error' => 'ShipStation v2 API key not configured (Tools > Shipping Labels, or zenX Shipping settings).'];
+        if ($key === '') return ['ok' => false, 'error' => 'ShipStation v2 API key not configured (Tools > Shipping Labels, zenX Elite Shipper or zenX Shipping settings).'];
         $ch = curl_init(self::API_BASE . $path);
         $headers = ['api-key: ' . $key, 'Content-Type: application/json', 'Accept: application/json'];
         curl_setopt_array($ch, [
@@ -337,7 +374,7 @@ class JnsPrintLabelsManager
     public static function balanceInfo($force = false)
     {
         if (self::demoMode()) {
-            $bal = isset($_SESSION['jns_pl_demo_balance']) ? (float)$_SESSION['jns_pl_demo_balance'] : 24.99;
+            $bal = isset($_SESSION['zenx_pl_demo_balance']) ? (float)$_SESSION['zenx_pl_demo_balance'] : 24.99;
             return ['ok' => true, 'demo' => true, 'balance' => $bal, 'currency' => 'USD',
                 'carriers' => [
                     ['carrier_id' => 'demo-usps', 'name' => 'USPS (DEMO)', 'code' => 'usps',
@@ -348,9 +385,9 @@ class JnsPrintLabelsManager
                      'requires_funded' => true, 'balance' => $bal, 'primary' => false],
                 ], 'error' => ''];
         }
-        if (!$force && !empty($_SESSION['jns_pl_balance_cache']) &&
-            time() - (int)($_SESSION['jns_pl_balance_cache']['time'] ?? 0) < 60) {
-            return $_SESSION['jns_pl_balance_cache']['info'];
+        if (!$force && !empty($_SESSION['zenx_pl_balance_cache']) &&
+            time() - (int)($_SESSION['zenx_pl_balance_cache']['time'] ?? 0) < 60) {
+            return $_SESSION['zenx_pl_balance_cache']['info'];
         }
         $res = self::api('GET', '/v2/carriers');
         if (!$res['ok']) {
@@ -378,7 +415,7 @@ class JnsPrintLabelsManager
         $balance = $fundedBalances ? max($fundedBalances) : null;
         $info = ['ok' => true, 'demo' => false, 'balance' => $balance, 'currency' => 'USD',
             'carriers' => $carriers, 'error' => ''];
-        $_SESSION['jns_pl_balance_cache'] = ['time' => time(), 'info' => $info];
+        $_SESSION['zenx_pl_balance_cache'] = ['time' => time(), 'info' => $info];
         return $info;
     }
     private static function carrierBalance($info, $carrierId)
@@ -493,19 +530,27 @@ class JnsPrintLabelsManager
         $hasZenxFreight = $hasCol('zenx_freight_class');
         $hasFreightCols = $hasCol('products_freightquote_class');
         $freightClass = ''; $freightNmfc = ''; $units = 0; $protectFromFreezing = false;
+        $shipTags = []; $models = [];
+        $hasShipTag = $hasCol('Shipping');
+        $hasVendorCol = $hasCol('vendor');
+        $hasShipsFromVendor = $hasCol('ships_from_vendor');
         $hasZenxFreeze = $hasCol('zenx_protect_from_freezing');
         $hasFreezeCol = $hasCol('products_protect_from_freezing');
-        $sql = "SELECT op.products_quantity, p.products_weight" .
+        $sql = "SELECT op.products_quantity, op.products_model, p.products_weight" .
             ($hasDims ? ", p.products_length, p.products_width, p.products_height" : "") .
             ($hasZenxFreight ? ", p.zenx_freight_class, p.zenx_freight_nmfc" : "") .
             ($hasFreightCols ? ", p.products_freightquote_class, p.products_freightquote_nmfc" : "") .
             ($hasZenxFreeze ? ", p.zenx_protect_from_freezing" : "") .
             ($hasFreezeCol ? ", p.products_protect_from_freezing" : "") .
+            ($hasShipTag ? ", p.Shipping" : "") .
+            ($hasVendorCol ? ", p.vendor" : "") .
+            ($hasShipsFromVendor ? ", p.ships_from_vendor" : "") .
             " FROM " . TABLE_ORDERS_PRODUCTS . " op LEFT JOIN " . TABLE_PRODUCTS .
             " p ON p.products_id=op.products_id WHERE op.orders_id=" . (int)$oID;
         $pr = $db->Execute($sql);
         while (!$pr->EOF) {
             $units += (float)$pr->fields['products_quantity'];
+            $models[] = (string)($pr->fields['products_model'] ?? '');
             if ($freightClass === '') {
                 $freightClass = trim((string)($pr->fields['zenx_freight_class'] ?? ''))
                     ?: trim((string)($pr->fields['products_freightquote_class'] ?? ''));
@@ -516,6 +561,12 @@ class JnsPrintLabelsManager
             }
             if ((int)($pr->fields['zenx_protect_from_freezing'] ?? 0) === 1
                 || (int)($pr->fields['products_protect_from_freezing'] ?? 0) === 1) $protectFromFreezing = true;
+            $tag = trim((string)($pr->fields['Shipping'] ?? ''));
+            if ($tag !== '') {
+                $shipTags[] = ['tag' => $tag,
+                    'vendor' => trim((string)($pr->fields['vendor'] ?? '')),
+                    'ships_from_vendor' => (int)($pr->fields['ships_from_vendor'] ?? 0)];
+            }
             $weight += (float)($pr->fields['products_weight'] ?? 0) * (float)$pr->fields['products_quantity'];
             if ($hasDims) {
                 $dims[0] = max($dims[0], (float)($pr->fields['products_length'] ?? 0));
@@ -564,6 +615,7 @@ class JnsPrintLabelsManager
         $isPallet = stripos($parseText, 'pallet') !== false;
         return ['order' => $o, 'weight' => round($pkgWeightEach, 2), 'dims' => $pkgDims,
                 'ship_method' => $shipMethod, 'pkg_count' => $pkgCount, 'pkg_label' => $pkgLabel,
+                'models' => $models,
                 'freight' => [
                     'pallets' => $isPallet ? max(1, $pkgCount) : 1,
                     'dims' => $isPallet ? $pkgDims : [48, 40, 36],
@@ -572,6 +624,7 @@ class JnsPrintLabelsManager
                     'class' => $freightClass,
                     'nmfc' => $freightNmfc,
                     'protect_from_freezing' => $protectFromFreezing,
+                    'ship_tags' => $shipTags,
                 ]];
     }
 
@@ -699,23 +752,31 @@ class JnsPrintLabelsManager
         global $db;
         $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
             " WHERE configuration_key IN ('MODULE_SHIPPING_ZENXSHIPPING_FREIGHT_PROVIDER_ACCOUNT_ID'," .
+            " 'MODULE_SHIPPING_ZENXELITESHIPPER_SHIPSTATION_FREIGHT_PROVIDER_ACCOUNT_ID'," .
             " 'MODULE_SHIPPING_SHIPSTATION_RATES_FREIGHT_PROVIDER_ACCOUNT_ID')" .
             " ORDER BY configuration_key LIKE 'MODULE_SHIPPING_ZENXSHIPPING_%' DESC LIMIT 1");
         if (!$r->EOF && trim((string)$r->fields['configuration_value']) !== '') {
             return trim((string)$r->fields['configuration_value']);
         }
-        if (!empty($_SESSION['jns_pl_freight_provider'])) return (string)$_SESSION['jns_pl_freight_provider'];
+        if (!empty($_SESSION['zenx_pl_freight_provider'])) return (string)$_SESSION['zenx_pl_freight_provider'];
         $res = self::api('GET', '/v2/freight/provider_accounts');
         if (!$res['ok']) return '';
         $accounts = $res['data']['freight_provider_accounts'] ?? [];
         $id = (string)($accounts[0]['freight_provider_account_id'] ?? '');
-        if ($id !== '') $_SESSION['jns_pl_freight_provider'] = $id;
+        if ($id !== '') $_SESSION['zenx_pl_freight_provider'] = $id;
         return $id;
     }
     private static function freightAddress($addr, $locationType)
     {
         $addr['location_type'] = $locationType;
         unset($addr['address_residential_indicator']);
+        // ShipStation freight booking requires company_name on both
+        // addresses, even for a residential delivery with no company.
+        // Fall back to the person's/store name (parcel labels are
+        // unaffected - they do not go through freightAddress()).
+        if (trim((string)($addr['company_name'] ?? '')) === '' && trim((string)($addr['name'] ?? '')) !== '') {
+            $addr['company_name'] = trim((string)$addr['name']);
+        }
         return $addr;
     }
     /** Delivery type => [location_type, default accessorials]. */
@@ -746,6 +807,234 @@ class JnsPrintLabelsManager
         $cold = ['AK','CO','CT','DC','IA','ID','IL','IN','KS','KY','MA','MD','ME','MI','MN','MO','MT','ND','NE','NH','NJ','NM','NV','NY','OH','OR','PA','RI','SD','UT','VA','VT','WA','WI','WV','WY'];
         return in_array($state, $cold, true);
     }
+
+    /** Custom ship-from locations saved in Tools > zenX Shipping
+     *  Labels > Ship-From (JSON setting ship_from_locations).
+     *  Each: id, name, phone, street, city, state, postcode, country. */
+    public static function customShipFromLocations()
+    {
+        $raw = json_decode((string)self::setting('ship_from_locations', ''), true);
+        if (!is_array($raw)) return [];
+        $out = [];
+        foreach ($raw as $loc) {
+            if (!is_array($loc)) continue;
+            $id = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($loc['id'] ?? ''));
+            $name = trim((string)($loc['name'] ?? ''));
+            if ($id === '' || $name === '') continue;
+            $out[] = [
+                'id' => $id, 'name' => $name,
+                'phone' => trim((string)($loc['phone'] ?? '')),
+                'street' => trim((string)($loc['street'] ?? '')),
+                'city' => trim((string)($loc['city'] ?? '')),
+                'state' => trim((string)($loc['state'] ?? '')),
+                'postcode' => trim((string)($loc['postcode'] ?? '')),
+                'country' => strtoupper(trim((string)($loc['country'] ?? 'US'))) ?: 'US',
+            ];
+        }
+        return $out;
+    }
+
+    public static function saveCustomShipFromLocations(array $locations)
+    {
+        $clean = [];
+        foreach ($locations as $loc) {
+            if (!is_array($loc) || trim((string)($loc['name'] ?? '')) === '') continue;
+            $id = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($loc['id'] ?? ''));
+            if ($id === '') $id = 'loc' . substr(md5(json_encode($loc) . count($clean)), 0, 10);
+            $clean[] = [
+                'id' => $id,
+                'name' => substr(trim((string)$loc['name']), 0, 100),
+                'phone' => substr(trim((string)($loc['phone'] ?? '')), 0, 40),
+                'street' => substr(trim((string)($loc['street'] ?? '')), 0, 150),
+                'city' => substr(trim((string)($loc['city'] ?? '')), 0, 100),
+                'state' => substr(trim((string)($loc['state'] ?? '')), 0, 50),
+                'postcode' => substr(trim((string)($loc['postcode'] ?? '')), 0, 20),
+                'country' => substr(strtoupper(trim((string)($loc['country'] ?? 'US'))) ?: 'US', 0, 2),
+            ];
+        }
+        self::setSetting('ship_from_locations', json_encode($clean));
+        return $clean;
+    }
+
+    /** Validate a ship-from address before quoting/buying. Returns
+     *  '' when usable, else a plain-language problem. */
+    public static function shipFromProblem(array $addr)
+    {
+        $missing = [];
+        foreach (['name' => 'name', 'address_line1' => 'street',
+                  'city_locality' => 'city', 'state_province' => 'state',
+                  'postal_code' => 'postcode', 'country_code' => 'country'] as $k => $label) {
+            if (trim((string)($addr[$k] ?? '')) === '') $missing[] = $label;
+        }
+        if ($missing) return 'missing ' . implode(', ', $missing);
+        $country = strtoupper(trim((string)$addr['country_code']));
+        if (!preg_match('/^[A-Z]{2}$/', $country)) return 'country must be a 2-letter code (e.g. US)';
+        if ($country === 'US') {
+            if (!preg_match('/^[A-Z]{2}$/', strtoupper(trim((string)$addr['state_province'])))) {
+                return 'US state must be the 2-letter code (e.g. FL)';
+            }
+            if (!preg_match('/^\d{5}(-\d{4})?$/', trim((string)$addr['postal_code']))) {
+                return 'US postcode must be 5 digits (ZIP+4 allowed)';
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Every ship-from choice for a parcel label or freight booking:
+     * the store (default), custom saved locations, and vendor
+     * locations on file (zenX Shipping origins). Keys: 'store',
+     * 'custom:<id>', 'tag:<Shipping tag>'. Each entry carries a
+     * display 'label' and 'group' for the picker.
+     */
+    public static function shipFromLocations($data = null)
+    {
+        $locations = self::freightOrigins($data);
+        $locations['store']['group'] = 'Store';
+        foreach (array_keys($locations) as $k) {
+            if ($k !== 'store') $locations[$k]['group'] = 'Vendor locations';
+        }
+        $store = $locations['store'];
+        $custom = [];
+        foreach (self::customShipFromLocations() as $loc) {
+            $key = 'custom:' . $loc['id'];
+            $custom[$key] = [
+                'name' => $loc['name'], 'company_name' => $loc['name'],
+                'phone' => $loc['phone'] !== '' ? $loc['phone'] : $store['phone'],
+                'address_line1' => $loc['street'],
+                'city_locality' => $loc['city'],
+                'state_province' => self::normalizeState($loc['state'], $loc['country']),
+                'postal_code' => $loc['postcode'],
+                'country_code' => $loc['country'],
+                'address_residential_indicator' => 'no',
+                'label' => $loc['name'] . ' — ' . trim($loc['street'] . ', ' .
+                    $loc['city'] . ' ' . strtoupper($loc['state']) . ' ' . $loc['postcode'], ', '),
+                'group' => 'Saved locations',
+            ];
+        }
+        // Store first, then saved locations, then vendor locations.
+        return ['store' => $locations['store']] + $custom +
+            array_diff_key($locations, ['store' => true]);
+    }
+
+    /** Default parcel ship-from key: the saved default, else store. */
+    public static function defaultShipFromKey($data = null, $locations = null)
+    {
+        if ($locations === null) $locations = self::shipFromLocations($data);
+        $saved = trim((string)self::setting('default_ship_from', 'store'));
+        return isset($locations[$saved]) ? $saved : 'store';
+    }
+
+    /**
+     * Freight ship-from (BOL pickup) choices: the store plus every
+     * vendor origin on file in zenX Shipping (zenx_shipping_origins
+     * table and ORIGIN_MAP config, when present). Generic - no vendor
+     * address is hard-coded here; origins are read from the store's
+     * own zenX Shipping setup. Key 'store' or 'tag:<Shipping tag>'.
+     */
+    public static function freightOrigins($data = null)
+    {
+        global $db;
+        $store = self::shipFrom();
+        $origins = ['store' => $store + ['label' => 'Store — ' .
+            trim($store['name'] . ', ' . $store['address_line1'] . ', ' .
+                 $store['city_locality'] . ' ' . $store['state_province'] . ' ' . $store['postal_code'], ', ')]];
+        $add = static function ($tag, $name, $address, $city, $state, $postcode, $country = 'US') use (&$origins, $store) {
+            $tag = trim((string)$tag); $postcode = trim((string)$postcode);
+            if ($tag === '' || $postcode === '') return;
+            $key = 'tag:' . $tag;
+            if (isset($origins[$key])) return;
+            $name = trim((string)$name) !== '' ? trim((string)$name) : $tag;
+            $origins[$key] = [
+                'name' => $name,
+                'company_name' => $name,
+                'phone' => $store['phone'],
+                'address_line1' => trim((string)$address),
+                'city_locality' => trim((string)$city),
+                'state_province' => self::normalizeState((string)$state, (string)$country),
+                'postal_code' => $postcode,
+                'country_code' => strtoupper(trim((string)$country)) ?: 'US',
+                'address_residential_indicator' => 'no',
+                'label' => $name . ' — ' . trim(trim((string)$address) . ', ' .
+                    trim((string)$city) . ' ' . strtoupper(trim((string)$state)) . ' ' . $postcode, ', ') .
+                    ' (' . $tag . ')',
+            ];
+        };
+        try {
+            $tbl = self::table('zenx_shipping_origins');
+            $exists = $db->Execute("SHOW TABLES LIKE '" . zen_db_input($tbl) . "'");
+            if (!$exists->EOF) {
+                $r = $db->Execute("SELECT tag, name, address, city, state, postcode FROM " . $tbl . " ORDER BY tag");
+                while (!$r->EOF) {
+                    $add($r->fields['tag'], $r->fields['name'], $r->fields['address'],
+                         $r->fields['city'], $r->fields['state'], $r->fields['postcode']);
+                    $r->MoveNext();
+                }
+            }
+            $cfg = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
+                " WHERE configuration_key IN ('MODULE_SHIPPING_ZENXSHIPPING_ORIGIN_MAP'," .
+                " 'MODULE_SHIPPING_SHIPSTATION_RATES_ORIGIN_MAP') LIMIT 1");
+            if (!$cfg->EOF) {
+                $map = json_decode((string)$cfg->fields['configuration_value'], true);
+                if (is_array($map)) {
+                    foreach ($map as $tag => $entry) {
+                        if (is_array($entry)) {
+                            $add($tag, $entry['name'] ?? $tag, $entry['address'] ?? '',
+                                 $entry['city'] ?? '', $entry['state'] ?? '',
+                                 $entry['postcode'] ?? '', $entry['country'] ?? 'US');
+                        }
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // No zenX Shipping origins available - store only.
+        }
+        // Drop vendor entries that are just the store address under
+        // another name, unless this order's products use that tag.
+        $orderTags = [];
+        foreach (($data['freight']['ship_tags'] ?? []) as $t) $orderTags[strtolower($t['tag'])] = true;
+        foreach (array_keys($origins) as $key) {
+            if ($key === 'store') continue;
+            $o = $origins[$key];
+            $sameAsStore = $o['postal_code'] === $store['postal_code'] &&
+                strcasecmp(trim($o['address_line1']), trim($store['address_line1'])) === 0;
+            if ($sameAsStore && empty($orderTags[strtolower(substr($key, 4))])) unset($origins[$key]);
+        }
+        // One entry per physical address (many tags share a warehouse);
+        // the order's own tag wins so its label stays recognizable.
+        $byAddress = []; $deduped = ['store' => $origins['store']];
+        foreach ($origins as $key => $o) {
+            if ($key === 'store') continue;
+            $addrKey = strtolower(trim($o['address_line1'])) . '|' . $o['postal_code'];
+            $isOrderTag = !empty($orderTags[strtolower(substr($key, 4))]);
+            if (!isset($byAddress[$addrKey])) {
+                $byAddress[$addrKey] = $key; $deduped[$key] = $o;
+            } elseif ($isOrderTag) {
+                unset($deduped[$byAddress[$addrKey]]);
+                $byAddress[$addrKey] = $key; $deduped[$key] = $o;
+            }
+        }
+        return $deduped;
+    }
+
+    /** Default freight ship-from key for an order: its vendor origin. */
+    public static function freightDefaultOriginKey($data, $origins = null)
+    {
+        if ($origins === null) $origins = self::freightOrigins($data);
+        $store = $origins['store'];
+        foreach (($data['freight']['ship_tags'] ?? []) as $t) {
+            if (strcasecmp($t['tag'], 'Stock') === 0) continue;
+            foreach (['tag:' . $t['tag'], 'tag:' . ($t['vendor'] ?? '')] as $key) {
+                if (!isset($origins[$key])) continue;
+                $o = $origins[$key];
+                $isStore = $o['postal_code'] === $store['postal_code'] &&
+                    strcasecmp(trim($o['address_line1']), trim($store['address_line1'])) === 0;
+                if (!$isStore || !empty($t['ships_from_vendor'])) return $key;
+            }
+        }
+        return 'store';
+    }
+
     private static function freightFromPost($data)
     {
         $types = self::freightDeliveryTypes();
@@ -761,7 +1050,7 @@ class JnsPrintLabelsManager
         $totalWeight = max(1, (float)($_POST['fr_weight'] ?? 1));
         $pieces = max(1, (int)($_POST['fr_pieces'] ?? 1));
         $description = trim((string)($_POST['fr_description'] ?? ''));
-        if ($description === '') $description = 'Flooring / building materials';
+        if ($description === '') $description = 'General merchandise';
         if (!empty($accessorials['protection_from_cold']) && stripos($description, 'PROTECT FROM FREEZING') === false) {
             $description .= ' - PROTECT FROM FREEZING';
         }
@@ -785,15 +1074,24 @@ class JnsPrintLabelsManager
             'stackable' => !empty($_POST['fr_stackable']),
             'commodities' => [$commodity],
         ]];
-        $shipFrom = self::freightAddress(self::shipFrom(), 'commercial');
-        $shipFrom['company_name'] = $shipFrom['name'];
+        $origins = self::shipFromLocations($data);
+        $originKey = trim((string)($_POST['fr_origin'] ?? ''));
+        if (!isset($origins[$originKey])) $originKey = self::freightDefaultOriginKey($data, $origins);
+        $origin = $origins[$originKey];
+        $originLabel = $origin['label'];
+        unset($origin['label']);
+        $shipFrom = self::freightAddress($origin, 'commercial');
+        if (trim((string)($shipFrom['company_name'] ?? '')) === '') {
+            $shipFrom['company_name'] = $shipFrom['name'];
+        }
         $shipTo = self::freightAddress(self::shipTo($data['order']), $types[$deliveryType][1]);
         return ['delivery_type' => $deliveryType, 'accessorials' => $accessorials,
                 'handling_units' => $handlingUnits, 'ship_from' => $shipFrom, 'ship_to' => $shipTo,
                 'form' => ['pallets' => $pallets, 'total_weight' => $totalWeight, 'pieces' => $pieces,
                     'description' => $description, 'class' => $commodity['freight_class'], 'nmfc' => $nmfc,
                     'length' => $handlingUnits[0]['length'], 'width' => $handlingUnits[0]['width'],
-                    'height' => $handlingUnits[0]['height'], 'stackable' => $handlingUnits[0]['stackable']]];
+                    'height' => $handlingUnits[0]['height'], 'stackable' => $handlingUnits[0]['stackable'],
+                    'origin' => $originKey, 'origin_label' => $originLabel]];
     }
     private static function downloadDocument($url)
     {
@@ -815,11 +1113,36 @@ class JnsPrintLabelsManager
     }
 
     /** Returns ['ok'=>bool,'message'=>str] or null. Streams PDF for reprint/buy-print. */
-    /** Is USPS Ground Advantage ticked in zenX Shipping > Services Offered? */
+    /** Is USPS Ground Advantage offered by the active shipping
+     *  module? Elite Shipper when enabled (its USPS services
+     *  setting / carrier configs), else zenX Shipping services. */
     private static function groundAdvantageOffered()
     {
         global $db;
         try {
+            $elite = $db->Execute("SELECT configuration_value FROM "
+                . TABLE_CONFIGURATION
+                . " WHERE configuration_key ="
+                . " 'MODULE_SHIPPING_ZENXELITESHIPPER_STATUS' LIMIT 1");
+            if (!$elite->EOF
+                && strcasecmp((string)$elite->fields['configuration_value'],
+                    'True') === 0) {
+                $r = $db->Execute("SELECT configuration_value FROM "
+                    . TABLE_CONFIGURATION
+                    . " WHERE configuration_key ="
+                    . " 'MODULE_SHIPPING_ZENXELITESHIPPER_DIRECT_USPS_SERVICES'"
+                    . " LIMIT 1");
+                if (!$r->EOF
+                    && trim((string)$r->fields['configuration_value']) !== '') {
+                    return strpos(strtolower(
+                        (string)$r->fields['configuration_value']),
+                        'usps_ground_advantage') !== false;
+                }
+                $c = $db->Execute("SELECT COUNT(*) AS n FROM "
+                    . "zenx_elite_shipping_carrier_configs"
+                    . " WHERE services LIKE '%usps_ground_advantage%'");
+                return $c->EOF || (int)$c->fields['n'] > 0;
+            }
             $r = $db->Execute("SELECT configuration_value FROM " . TABLE_CONFIGURATION .
                 " WHERE configuration_key = 'MODULE_SHIPPING_ZENXSHIPPING_SERVICES' LIMIT 1");
             if ($r->EOF) return true;
@@ -827,6 +1150,309 @@ class JnsPrintLabelsManager
         } catch (Throwable $e) {
             return true;
         }
+    }
+
+
+    /** True when the order's chosen shipping is a pickup (in-store /
+     *  vendor pickup / will-call). Delivery address on such orders is
+     *  usually the store itself, so rating a label would quote
+     *  store-to-store nonsense. */
+    public static function isPickupOrder(array $data)
+    {
+        $hay = (string)($data['ship_method'] ?? '') . ' '
+            . (string)($data['order']['shipping_module_code'] ?? '') . ' '
+            . (string)($data['order']['shipping_method'] ?? '');
+        return (bool)preg_match('/pick\s*-?\s*up|will\s*call/i', $hay);
+    }
+
+    /**
+     * In-house / installation-job order: no parcel label or freight
+     * booking belongs on it, so the whole panel is hidden and quote/
+     * buy are refused. Opt-in per store via the inhouse_model_prefix
+     * setting (blank = off, the generic default). When set, an order
+     * counts as in-house if any line model starts with the prefix,
+     * its shipping method starts with "Installation", or its status
+     * name starts with "In-House"/"In House".
+     */
+    public static function isInhouseOrder(array $data)
+    {
+        $prefix = trim(self::setting('inhouse_model_prefix', ''));
+        if ($prefix === '') return false;
+        foreach (($data['models'] ?? []) as $model) {
+            if (stripos(trim((string)$model), $prefix) === 0) return true;
+        }
+        $method = trim(strip_tags((string)($data['ship_method'] ?? '')));
+        if (stripos($method, 'Installation') === 0) return true;
+        $status = self::orderStatusName((int)($data['order']['orders_status'] ?? 0));
+        return stripos($status, 'In-House') === 0 || stripos($status, 'In House') === 0;
+    }
+
+    /**
+     * ShipStation-style shipping queue. Scans the most recent orders
+     * and buckets each one: ready (awaiting shipment), hold (payment
+     * hold / held for review - do not ship), pickup, shipped (label
+     * or freight booked, or a shipped/completed/delivered status),
+     * other (in-house job, cancelled, refunded, quote). Returns
+     * ['counts'=>[bucket=>n], 'rows'=>[filtered rows]].
+     */
+    public static function shippingQueue($filter = 'ready', $search = '', $scan = 1000)
+    {
+        global $db;
+        $counts = ['ready' => 0, 'hold' => 0, 'pickup' => 0, 'shipped' => 0, 'other' => 0, 'all' => 0];
+        $rows = [];
+        if (!self::schemaExists()) return ['counts' => $counts, 'rows' => $rows];
+        $sql = "SELECT o.orders_id, o.customers_name, o.customers_email_address,"
+            . " o.delivery_name, o.delivery_company, o.delivery_street_address,"
+            . " o.delivery_city, o.delivery_state, o.delivery_postcode, o.delivery_country,"
+            . " o.date_purchased, o.orders_status, o.order_total, o.order_weight,"
+            . " o.shipping_method, o.shipping_module_code, o.payment_method, o.payment_module_code,"
+            . " (SELECT s.orders_status_name FROM " . TABLE_ORDERS_STATUS . " s"
+            . "   WHERE s.orders_status_id=o.orders_status ORDER BY s.language_id LIMIT 1) AS status_name,"
+            . " (SELECT COALESCE(SUM(op.products_quantity),0) FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . "   WHERE op.orders_id=o.orders_id) AS item_qty,"
+            . " (SELECT GROUP_CONCAT(op.products_model SEPARATOR ',') FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . "   WHERE op.orders_id=o.orders_id) AS models,"
+            . " (SELECT op.products_name FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . "   WHERE op.orders_id=o.orders_id ORDER BY op.orders_products_id LIMIT 1) AS first_item,"
+            . " (SELECT COUNT(*) FROM " . self::table('zenx_labels') . " l"
+            . "   WHERE l.orders_id=o.orders_id AND l.status='purchased') AS label_count,"
+            . " (SELECT l.tracking_number FROM " . self::table('zenx_labels') . " l"
+            . "   WHERE l.orders_id=o.orders_id AND l.status='purchased' ORDER BY l.id DESC LIMIT 1) AS tracking,"
+            . " (SELECT COUNT(*) FROM " . self::table('zenx_freight_shipments') . " f"
+            . "   WHERE f.orders_id=o.orders_id AND f.status='booked') AS freight_count"
+            . " FROM " . TABLE_ORDERS . " o ORDER BY o.orders_id DESC LIMIT " . max(1, (int)$scan);
+        $r = $db->Execute($sql);
+        $search = trim((string)$search);
+        while (!$r->EOF) {
+            $row = $r->fields; $r->MoveNext();
+            $row['bucket'] = self::queueBucket($row);
+            $counts[$row['bucket']]++; $counts['all']++;
+            if ($filter !== 'all' && $row['bucket'] !== $filter) continue;
+            if ($search !== '') {
+                $hay = $row['orders_id'] . ' ' . $row['customers_name'] . ' ' . $row['customers_email_address']
+                    . ' ' . $row['delivery_name'] . ' ' . $row['delivery_city'] . ' ' . $row['delivery_state']
+                    . ' ' . $row['delivery_postcode'] . ' ' . ($row['tracking'] ?? '') . ' ' . ($row['models'] ?? '');
+                if (stripos($hay, $search) === false) continue;
+            }
+            $rows[] = $row;
+        }
+        return ['counts' => $counts, 'rows' => $rows];
+    }
+
+    /** Bucket one shipping-queue row (see shippingQueue). */
+    public static function queueBucket(array $row)
+    {
+        $data = ['ship_method' => (string)($row['shipping_method'] ?? ''),
+                 'models' => array_filter(explode(',', (string)($row['models'] ?? ''))),
+                 'order' => $row];
+        if (self::isInhouseOrder($data)) return 'other';
+        $status = (string)($row['status_name'] ?? '');
+        if (preg_match('/cancel|refund|quote/i', $status)) return 'other';
+        if (self::paymentHoldReason($row) !== '' || preg_match('/held/i', $status)) return 'hold';
+        if ((int)($row['label_count'] ?? 0) > 0 || (int)($row['freight_count'] ?? 0) > 0
+            || self::isShippedOrder($row)) return 'shipped';
+        if (self::isPickupOrder($data)) return 'pickup';
+        return 'ready';
+    }
+
+    /** Map an API package array to the panel's POST fields. */
+    private static function apiPackagePost(array $pkg)
+    {
+        $type = (string)($pkg['type'] ?? $pkg['package_type'] ?? '');
+        if ($type === 'package' || $type === 'letter') $type = '';
+        if ($type === 'flat_rate_box') $type = 'medium_flat_rate_box';
+        return [
+            'pkg_weight' => max(0.01, (float)($pkg['weight'] ?? 1)),
+            'pkg_length' => max(1, (float)($pkg['length'] ?? 12)),
+            'pkg_width' => max(1, (float)($pkg['width'] ?? 12)),
+            'pkg_height' => max(1, (float)($pkg['height'] ?? 12)),
+            'pkg_count' => max(1, min(20, (int)($pkg['count'] ?? 1))),
+            'pkg_type' => $type,
+        ];
+    }
+
+    /** Run handlePost() as the authenticated API actor. The caller
+     *  (Store Manager token API) has already authenticated; the panel
+     *  security token is generated here, never taken from the request. */
+    private static function apiHandle($oID, array $post, array $actor)
+    {
+        $oldPost = $_POST;
+        $oldToken = $_SESSION['securityToken'] ?? null;
+        self::$apiActor = ['id' => (int)($actor['id'] ?? 0),
+            'name' => substr(trim((string)($actor['name'] ?? 'Store Manager API')), 0, 128)];
+        $_SESSION['securityToken'] = bin2hex(random_bytes(16));
+        $_POST = $post + ['securityToken' => $_SESSION['securityToken']];
+        try {
+            return self::handlePost((int)$oID);
+        } finally {
+            $_POST = $oldPost;
+            if ($oldToken === null) unset($_SESSION['securityToken']);
+            else $_SESSION['securityToken'] = $oldToken;
+            self::$apiActor = null;
+        }
+    }
+
+    private static function apiPickupBlock($oID, $allowPickup)
+    {
+        $data = self::orderData((int)$oID);
+        if (!$data) return ['ok' => false, 'error' => 'Shipping Labels: order not found.'];
+        if (self::isInhouseOrder($data)) {
+            return ['ok' => false, 'inhouse' => true,
+                'error' => 'Order #' . (int)$oID . ' is an in-house/installation job, '
+                    . 'so no shipping label is created for it.'];
+        }
+        if (self::isPickupOrder($data) && !$allowPickup) {
+            return ['ok' => false, 'pickup' => true,
+                'ship_method' => strip_tags((string)$data['ship_method']),
+                'error' => 'Order #' . (int)$oID . ' is a pickup order ('
+                    . strip_tags((string)$data['ship_method']) . '). Its delivery '
+                    . 'address is the pickup location, so a label would ship to '
+                    . 'the store. Confirm the override only if you really mean '
+                    . 'to ship it to that address.'];
+        }
+        return null;
+    }
+
+    /**
+     * API quote for zenX Store Manager: real ShipStation rates through
+     * the same quote path as the admin panel (payment hold, shipped
+     * guard, PO Box filter, Ground Advantage setting, balances).
+     * $actor = ['id'=>admin id or 0, 'name'=>token name] from the
+     * authenticated caller. Returns normalized rates.
+     */
+    public static function apiQuote($oID, array $pkg, array $actor, $allowPickup = false)
+    {
+        $block = self::apiPickupBlock($oID, $allowPickup);
+        if ($block !== null) return $block;
+        $post = ['zenx_pl_action' => 'quote'] + self::apiPackagePost($pkg);
+        if (!empty($pkg['origin'])) $post['pkg_origin'] = (string)$pkg['origin'];
+        $res = self::apiHandle($oID, $post, $actor);
+        if (empty($res['ok'])) {
+            return ['ok' => false, 'error' => (string)($res['message'] ?? 'Quote failed.')];
+        }
+        $quote = $_SESSION['zenx_pl_quote_' . (int)$oID] ?? null;
+        if (!$quote) return ['ok' => false, 'error' => 'Shipping Labels: quote returned no rates.'];
+        $rates = [];
+        foreach ($quote['rates'] as $r) {
+            $rates[] = [
+                'rate_id' => (string)($r['rate_id'] ?? ''),
+                'carrier_id' => (string)($r['carrier_id'] ?? ''),
+                'carrier' => (string)($r['carrier_code'] ?? ''),
+                'service_code' => (string)($r['service_code'] ?? ''),
+                'service' => self::rateDisplayName($r),
+                'package_type' => (string)($r['package_type'] ?? $r['package_code'] ?? ''),
+                'cost' => round((float)($r['shipping_amount']['amount'] ?? 0), 2),
+                'currency' => 'USD',
+                'days' => isset($r['delivery_days']) ? (int)$r['delivery_days'] : null,
+                'requires_funded' => $r['_requires_funded'] ?? null,
+                'balance' => $r['_balance'] ?? null,
+            ];
+        }
+        $to = $quote['shipment']['ship_to'] ?? [];
+        return ['ok' => true, 'rates' => $rates,
+            'errors' => $quote['errors'] ?? [], 'demo' => self::demoMode(),
+            'pickup' => self::isPickupOrder(self::orderData((int)$oID) ?: ['ship_method'=>'','order'=>[]]),
+            'ship_to' => ['name' => (string)($to['name'] ?? ''),
+                'city' => (string)($to['city_locality'] ?? ''),
+                'state' => (string)($to['state_province'] ?? ''),
+                'postcode' => (string)($to['postal_code'] ?? ''),
+                'country' => (string)($to['country_code'] ?? '')],
+            'ship_from' => ['key' => (string)($quote['origin'] ?? 'store'),
+                'label' => (string)($quote['origin_label'] ?? 'Store')],
+            'message' => (string)($res['message'] ?? '')];
+    }
+
+    /**
+     * API buy for zenX Store Manager. Re-quotes in this request (the
+     * API is stateless; the panel session quote does not carry over),
+     * matches the rate the user picked by carrier/service/package and
+     * refuses if its cost moved, then buys through the same buy path
+     * as the panel (exact-cost confirm, low-balance guard, PO Box
+     * guard, idempotency, audit, tracking history/email).
+     * $want = ['rate_id','carrier_id','service_code','package_type',
+     *          'service','cost']; $opts = ['allow_pickup','notify',
+     *          'mark_shipped','idem'].
+     */
+    public static function apiBuy($oID, array $pkg, array $want, array $actor, array $opts = [])
+    {
+        $block = self::apiPickupBlock($oID, !empty($opts['allow_pickup']));
+        if ($block !== null) return $block;
+        $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($opts['idem'] ?? ''));
+        if ($idem === '') $idem = 'sm-' . (int)$oID . '-' . bin2hex(random_bytes(8));
+        global $db;
+        if (self::schemaExists()) {
+            $existing = $db->Execute("SELECT * FROM " . self::table('zenx_labels')
+                . " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+            if (!$existing->EOF) {
+                return ['ok' => true, 'already' => true,
+                    'tracking' => (string)$existing->fields['tracking_number'],
+                    'service' => (string)$existing->fields['service'],
+                    'cost' => (float)$existing->fields['cost'],
+                    'message' => 'Label already purchased (tracking '
+                        . $existing->fields['tracking_number'] . '). Not bought again.'];
+            }
+        }
+        if (!empty($opts['origin']) && empty($pkg['origin'])) $pkg['origin'] = (string)$opts['origin'];
+        $q = self::apiQuote($oID, $pkg, $actor, !empty($opts['allow_pickup']));
+        if (empty($q['ok'])) return $q;
+        $quote = $_SESSION['zenx_pl_quote_' . (int)$oID] ?? null;
+        $match = null;
+        foreach (($quote['rates'] ?? []) as $r) {
+            if ((string)($r['rate_id'] ?? '') === (string)($want['rate_id'] ?? '')
+                && ($want['rate_id'] ?? '') !== '') { $match = $r; break; }
+        }
+        if ($match === null) {
+            foreach (($quote['rates'] ?? []) as $r) {
+                if ((string)($r['service_code'] ?? '') !== (string)($want['service_code'] ?? '')) continue;
+                $wantPkg = (string)($want['package_type'] ?? '');
+                if ($wantPkg === 'package') $wantPkg = '';
+                $ratePkg = (string)($r['package_type'] ?? $r['package_code'] ?? '');
+                if ($ratePkg === 'package') $ratePkg = '';
+                if ($ratePkg !== $wantPkg) continue;
+                if (($want['carrier_id'] ?? '') !== ''
+                    && (string)($r['carrier_id'] ?? '') !== (string)$want['carrier_id']) continue;
+                $match = $r; break;
+            }
+        }
+        if ($match === null && ($want['service'] ?? '') !== '') {
+            foreach (($quote['rates'] ?? []) as $r) {
+                if (strcasecmp(self::rateDisplayName($r), (string)$want['service']) === 0) { $match = $r; break; }
+            }
+        }
+        if ($match === null) {
+            return ['ok' => false, 'error' => 'That rate is no longer offered for this '
+                . 'package. Get rates again and pick a current one. No label was purchased.'];
+        }
+        $cost = round((float)($match['shipping_amount']['amount'] ?? 0), 2);
+        $wantCost = round((float)($want['cost'] ?? 0), 2);
+        if ($wantCost > 0 && abs($cost - $wantCost) > 0.01) {
+            return ['ok' => false, 'cost_changed' => true, 'cost' => $cost,
+                'error' => 'The rate changed from $' . number_format($wantCost, 2)
+                    . ' to $' . number_format($cost, 2) . '. Get rates again and '
+                    . 'confirm the new cost. No label was purchased.'];
+        }
+        $post = ['zenx_pl_action' => 'buy', 'idem' => $idem,
+            'rate_id' => (string)$match['rate_id'], 'confirm_cost' => '1',
+            'confirm_amount' => number_format($cost, 2, '.', '')];
+        if (!empty($opts['notify'])) $post['notify_tracking'] = '1';
+        if (!empty($opts['mark_shipped'])) $post['mark_shipped'] = '1';
+        $res = self::apiHandle($oID, $post, $actor);
+        if (empty($res['ok'])) {
+            return ['ok' => false, 'error' => (string)($res['message'] ?? 'Buy failed.')];
+        }
+        $row = $db->Execute("SELECT * FROM " . self::table('zenx_labels')
+            . " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+        $out = ['ok' => true, 'message' => (string)($res['message'] ?? ''),
+            'demo' => self::demoMode(), 'cost' => $cost,
+            'service' => self::rateDisplayName($match)];
+        if (!$row->EOF) {
+            $out['tracking'] = (string)$row->fields['tracking_number'];
+            $out['tracking_url'] = (string)($row->fields['tracking_url'] ?? '');
+            $out['label_id'] = (string)$row->fields['label_id'];
+            $out['cost'] = (float)$row->fields['cost'];
+            $out['service'] = (string)$row->fields['service'];
+        }
+        return $out;
     }
 
     public static function handlePost($oID)
@@ -837,27 +1463,41 @@ class JnsPrintLabelsManager
         if (!isset($_POST['securityToken']) || !hash_equals((string)($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
             return ['ok' => false, 'message' => 'Shipping Labels: security token mismatch, try again.'];
         }
-        $action = (string)($_POST['jns_pl_action'] ?? '');
+        $action = (string)($_POST['zenx_pl_action'] ?? '');
         $data = self::orderData($oID);
         if (!$data) return ['ok' => false, 'message' => 'Shipping Labels: order not found.'];
 
+        if (self::isInhouseOrder($data)
+            && in_array($action, ['show_creator', 'quote', 'buy', 'freight_quote', 'freight_book'], true)) {
+            return ['ok' => false, 'message' => 'Shipping Labels: this is an in-house/installation '
+                . 'job order, so no shipping label or freight booking is created for it.'];
+        }
         if ($action === 'show_creator' || $action === 'hide_creator') {
+            $holdReason = self::paymentHoldReason($data['order']);
+            if ($holdReason !== '') {
+                return ['ok' => false, 'message' => 'Shipping Labels: ' . $holdReason];
+            }
             if (self::adminProfile() !== 1) {
                 return ['ok' => false, 'message' => 'Shipping Labels: only a Superuser (profile 1) can override the shipped-order label creator.'];
             }
             if ($action === 'show_creator') {
-                $_SESSION['jns_pl_creator_override_' . (int)$oID] = 1;
+                $_SESSION['zenx_pl_creator_override_' . (int)$oID] = 1;
                 self::audit($oID, 0, 'creator_override', 'Superuser showed label creator on shipped order');
                 return ['ok' => true, 'message' => 'Label creator shown for this shipped order (Superuser override).'];
             }
-            unset($_SESSION['jns_pl_creator_override_' . (int)$oID]);
+            unset($_SESSION['zenx_pl_creator_override_' . (int)$oID]);
             return ['ok' => true, 'message' => 'Label creator hidden again for this shipped order.'];
         }
-        if (in_array($action, ['quote', 'buy', 'freight_quote', 'freight_book'], true) &&
-            self::creatorHidden($oID, $data['order'])) {
-            return ['ok' => false, 'message' => 'Shipping Labels: this order is already ' .
-                self::orderStatusName((int)$data['order']['orders_status']) .
-                ' — label creator is hidden. Use tracking/reprint/void below, or a Superuser can override to create another label.'];
+        if (in_array($action, ['quote', 'buy', 'freight_quote', 'freight_book'], true)) {
+            $holdReason = self::paymentHoldReason($data['order']);
+            if ($holdReason !== '') {
+                return ['ok' => false, 'message' => 'Shipping Labels: ' . $holdReason];
+            }
+            if (self::creatorHidden($oID, $data['order'])) {
+                return ['ok' => false, 'message' => 'Shipping Labels: this order is already ' .
+                    self::orderStatusName((int)$data['order']['orders_status']) .
+                    ' — label creator is hidden. Use tracking/reprint/void below, or a Superuser can override to create another label.'];
+            }
         }
 
         if ($action === 'add_funds') {
@@ -892,11 +1532,11 @@ class JnsPrintLabelsManager
             $db->Execute("INSERT INTO " . self::table('zenx_labels_funds') . " (orders_id,carrier_id,carrier_name,amount,status,idempotency_key,admin_id,created_at) VALUES (" .
                 (int)$oID . ",'" . zen_db_input($carrierId) . "','" . zen_db_input((string)$carrier['name']) . "'," .
                 number_format($amount, 2, '.', '') . ",'pending','" . zen_db_input($idem) . "'," .
-                (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+                self::actorId() . ",NOW())");
             $fundRow = (int)$db->Insert_ID();
             if (self::demoMode()) {
                 $newBal = (float)($info['balance'] ?? 0) + $amount;
-                $_SESSION['jns_pl_demo_balance'] = $newBal;
+                $_SESSION['zenx_pl_demo_balance'] = $newBal;
                 $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='succeeded', balance_after=" .
                     number_format($newBal, 2, '.', '') . ", updated_at=NOW() WHERE id=" . $fundRow);
                 self::audit($oID, 0, 'add_funds', '$' . number_format($amount, 2) . ' to ' . $carrier['name'] .
@@ -910,7 +1550,7 @@ class JnsPrintLabelsManager
                 $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='failed', error='" .
                     zen_db_input(substr($res['error'], 0, 512)) . "', updated_at=NOW() WHERE id=" . $fundRow);
                 self::audit($oID, 0, 'add_funds_failed', '$' . number_format($amount, 2) . ' ' . $carrier['name'] . ': ' . $res['error']);
-                unset($_SESSION['jns_pl_balance_cache']);
+                unset($_SESSION['zenx_pl_balance_cache']);
                 return ['ok' => false, 'message' => 'Add Funds failed: ' . $res['error'] .
                     ' Note: ShipStation must enable the add_funds API endpoint for your account (support request). ' .
                     'You can add funds directly in ShipStation Payments & Subscription: ' . self::fundsUrl()];
@@ -920,7 +1560,7 @@ class JnsPrintLabelsManager
             $db->Execute("UPDATE " . self::table('zenx_labels_funds') . " SET status='succeeded'" .
                 ($newBal !== null ? ", balance_after=" . number_format((float)$newBal, 2, '.', '') : '') .
                 ", updated_at=NOW() WHERE id=" . $fundRow);
-            unset($_SESSION['jns_pl_balance_cache']);
+            unset($_SESSION['zenx_pl_balance_cache']);
             self::audit($oID, 0, 'add_funds', '$' . number_format($amount, 2) . ' to ' . $carrier['name'] .
                 ($newBal !== null ? ' balance $' . number_format((float)$newBal, 2) : ''));
             return ['ok' => true, 'message' => 'Added $' . number_format($amount, 2) . ' to ShipStation Balance' .
@@ -936,8 +1576,19 @@ class JnsPrintLabelsManager
                 return ['ok' => false, 'message' => 'Shipping Labels: USPS Flat Rate packaging is limited to 70 lb per package. Lower the weight or pick My box / package.'];
             }
             $pkgs = self::packagesFromPost();
+            $locations = self::shipFromLocations($data);
+            $originKey = trim((string)($_POST['pkg_origin'] ?? ''));
+            if (!isset($locations[$originKey])) $originKey = self::defaultShipFromKey($data, $locations);
+            $origin = $locations[$originKey];
+            $originLabel = $origin['label'];
+            unset($origin['label'], $origin['group']);
+            $problem = self::shipFromProblem($origin);
+            if ($problem !== '') {
+                return ['ok' => false, 'message' => 'Shipping Labels: ship-from \'' . $originLabel .
+                    '\' cannot be used (' . $problem . '). Fix it in Tools > zenX Shipping Labels > Ship-From, or pick another ship-from. No rates were quoted.'];
+            }
             $shipment = ['validate_address' => 'no_validation',
-                'ship_to' => self::shipTo($data['order']), 'ship_from' => self::shipFrom(), 'packages' => $pkgs];
+                'ship_to' => self::shipTo($data['order']), 'ship_from' => $origin, 'packages' => $pkgs];
             $quoteErrors = [];
             if (self::demoMode()) {
                 $rates = [
@@ -1021,9 +1672,11 @@ class JnsPrintLabelsManager
                 $rate['_balance'] = $cb['balance'] ?? ($balInfo['balance'] ?? null);
             }
             unset($rate);
-            $_SESSION['jns_pl_quote_' . $oID] = ['shipment' => $shipment, 'rates' => $rates,
+            $_SESSION['zenx_pl_quote_' . $oID] = ['shipment' => $shipment, 'rates' => $rates,
+                'origin' => $originKey, 'origin_label' => $originLabel,
                 'errors' => array_values(array_unique($quoteErrors)), 'time' => time()];
-            self::audit($oID, 0, 'quote', count($rates) . ' rates' . (self::demoMode() ? ' (demo)' : ''));
+            self::audit($oID, 0, 'quote', count($rates) . ' rates, ship-from ' . $originLabel .
+                (self::demoMode() ? ' (demo)' : ''));
             return ['ok' => true, 'message' => 'Shipping Labels: ' . count($rates) . ' rate(s) quoted. Pick one, confirm cost, then Buy & Print.'];
         }
 
@@ -1036,9 +1689,13 @@ class JnsPrintLabelsManager
                 return ['ok' => true, 'message' => 'Shipping Labels: label already purchased (tracking ' .
                     $existing->fields['tracking_number'] . '). Use Reprint.'];
             }
-            $quote = $_SESSION['jns_pl_quote_' . $oID] ?? null;
+            $quote = $_SESSION['zenx_pl_quote_' . $oID] ?? null;
             if (!$quote || time() - (int)$quote['time'] > 1800) {
                 return ['ok' => false, 'message' => 'Shipping Labels: quote expired. Get rates again before buying.'];
+            }
+            $postedOrigin = trim((string)($_POST['pkg_origin'] ?? ''));
+            if ($postedOrigin !== '' && isset($quote['origin']) && $postedOrigin !== $quote['origin']) {
+                return ['ok' => false, 'message' => 'Shipping Labels: ship-from changed after quoting. Get rates again so the label ships from the address shown. No label was purchased.'];
             }
             $rateId = (string)($_POST['rate_id'] ?? '');
             $rate = null;
@@ -1120,11 +1777,11 @@ class JnsPrintLabelsManager
                 zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','label_created','" .
                 zen_db_input($trackingUrl) . "','" .
                 zen_db_input(base64_encode($pdf)) . "','" . zen_db_input($idem) . "'," .
-                (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+                self::actorId() . ",NOW())");
             $rowId = (int)$db->Insert_ID();
-            self::audit($oID, $rowId, 'buy', $svcName . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . (self::demoMode() ? ' (demo)' : ''));
-            unset($_SESSION['jns_pl_quote_' . $oID]);
-            unset($_SESSION['jns_pl_balance_cache']);
+            self::audit($oID, $rowId, 'buy', $svcName . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . ', ship-from ' . ($quote['origin_label'] ?? 'store') . (self::demoMode() ? ' (demo)' : ''));
+            unset($_SESSION['zenx_pl_quote_' . $oID]);
+            unset($_SESSION['zenx_pl_balance_cache']);
 
             // Tracking: history slot (Ty format) + customer email link.
             $labelRow = ['id' => $rowId, 'orders_id' => (int)$oID,
@@ -1254,8 +1911,9 @@ class JnsPrintLabelsManager
                     return ['ok' => false, 'message' => 'Freight: no carrier offers returned for this lane. Check pallet weight/dims/class and delivery address.'];
                 }
             }
-            $_SESSION['jns_pl_freight_quote_' . $oID] = ['freight' => $fr, 'offers' => $offers, 'time' => time()];
-            self::audit($oID, 0, 'freight_quote', count($offers) . ' offers, ' . $fr['form']['pallets'] .
+            $_SESSION['zenx_pl_freight_quote_' . $oID] = ['freight' => $fr, 'offers' => $offers, 'time' => time()];
+            self::audit($oID, 0, 'freight_quote', count($offers) . ' offers, ship-from ' .
+                ($fr['form']['origin_label'] ?? 'store') . ', ' . $fr['form']['pallets'] .
                 ' pallet(s) ' . $fr['form']['total_weight'] . ' lb class ' . $fr['form']['class'] .
                 (self::demoMode() ? ' (demo)' : ''));
             return ['ok' => true, 'message' => 'Freight: ' . count($offers) . ' offer(s) quoted. Pick one, set pickup, confirm cost, then Book Freight.'];
@@ -1271,7 +1929,7 @@ class JnsPrintLabelsManager
                 return ['ok' => true, 'message' => 'Freight already booked (BOL ' .
                     $existing->fields['bol_number'] . '). Use Print BOL. It was not booked again.'];
             }
-            $quote = $_SESSION['jns_pl_freight_quote_' . $oID] ?? null;
+            $quote = $_SESSION['zenx_pl_freight_quote_' . $oID] ?? null;
             if (!$quote || time() - (int)$quote['time'] > 1800) {
                 return ['ok' => false, 'message' => 'Freight quote expired. Get freight rates again before booking.'];
             }
@@ -1290,6 +1948,9 @@ class JnsPrintLabelsManager
             $close = preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', (string)($_POST['fr_close_time'] ?? ''))
                 ? (string)$_POST['fr_close_time'] : self::setting('freight_close_time', '15:00');
             $fr = $quote['freight'];
+            if (empty($fr['form']['origin'])) {
+                return ['ok' => false, 'message' => 'Get freight rates again before booking, so the BOL ship-from (pickup) address is the one shown in Freight Step 1.'];
+            }
             $carrierName = (string)($offer['carrier_name'] ?? 'Freight');
             $service = trim($carrierName . ' ' . (string)($offer['service_name'] ?? 'LTL'));
             if (self::demoMode()) {
@@ -1302,6 +1963,11 @@ class JnsPrintLabelsManager
                 $documents = [['type' => 'BILL_OF_LADING', 'url' => '']];
                 $pdf = self::demoPdf($oID, 'DEMO BILL OF LADING - ' . $service, 'BOL ' . $bol . ' PRO ' . $pro);
             } else {
+                // Re-normalize: a quote taken before the company_name
+                // fallback existed still carries a blank company_name
+                // in the session, and booking would fail again.
+                $fr['ship_from'] = self::freightAddress($fr['ship_from'], $fr['ship_from']['location_type'] ?? 'commercial');
+                $fr['ship_to'] = self::freightAddress($fr['ship_to'], $fr['ship_to']['location_type'] ?? 'residential');
                 $res = self::api('POST', '/v2/freight/shipments', [
                     'offer_id' => $offerId,
                     'ship_from' => $fr['ship_from'],
@@ -1339,12 +2005,12 @@ class JnsPrintLabelsManager
                 zen_db_input(base64_encode($pdf)) . "','" .
                 zen_db_input(json_encode(['form' => $fr['form'], 'delivery_type' => $fr['delivery_type'],
                     'accessorials' => $fr['accessorials'], 'ready_time' => $ready, 'close_time' => $close])) . "','" .
-                zen_db_input($idem) . "'," . (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+                zen_db_input($idem) . "'," . self::actorId() . ",NOW())");
             $rowId = (int)$db->Insert_ID();
             self::audit($oID, $rowId, 'freight_book', $service . ' $' . number_format($cost, 2) .
                 ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
                 (self::demoMode() ? ' (demo, no real booking)' : ''));
-            unset($_SESSION['jns_pl_freight_quote_' . $oID]);
+            unset($_SESSION['zenx_pl_freight_quote_' . $oID]);
             $freightTracking = $pro !== '' ? $pro : $bol;
             $emailed = false;
             if (!empty($_POST['fr_notify_tracking']) && !self::demoMode()) {
@@ -1937,7 +2603,7 @@ class JnsPrintLabelsManager
             ",'USD','" . (!empty($lab['voided']) ? 'voided' : 'purchased') . "','label_created','" .
             zen_db_input(self::trackingUrl($carrierKey, $tracking)) . "','" .
             zen_db_input(base64_encode($pdf)) . "','" .
-            zen_db_input($idem) . "'," . (int)($_SESSION['admin_id'] ?? 0) . ",NOW())");
+            zen_db_input($idem) . "'," . self::actorId() . ",NOW())");
         $rowId = (int)$db->Insert_ID();
         self::audit($oID, $rowId, 'tracking_import', $tracking . ' label ' . ($lab['label_id'] ?? ''));
         // Backfill the Ty slot on the shipped history row if it is empty,
@@ -1965,7 +2631,7 @@ class JnsPrintLabelsManager
     }
     public static function trackingEndpointUrl()
     {
-        return self::storeUrl() . 'index.php?main_page=jns_shipping_tracking&token=' .
+        return self::storeUrl() . 'index.php?main_page=zenx_shipping_tracking&token=' .
             self::trackingToken();
     }
     /** Register track_event_v2 (+freight) webhooks with ShipStation. */
@@ -2229,7 +2895,7 @@ class JnsPrintLabelsManager
     private static function printLayoutPicker()
     {
         $current = self::currentPrintLayout();
-        $h = '<label style="font-weight:normal">Print layout <select name="print_layout" class="jns-pl-print-layout">';
+        $h = '<label style="font-weight:normal">Print layout <select name="print_layout" class="zenx-pl-print-layout">';
         foreach (self::printLayouts() as $value => $label) {
             $h .= '<option value="' . $value . '"' . ($value === $current ? ' selected' : '') . '>' .
                 self::e($label) . '</option>';
@@ -2561,17 +3227,20 @@ class JnsPrintLabelsManager
         return $pdf;
     }
 
-    public static function renderPanel($oID)
+    public static function renderPanel($oID, $formPage = null)
     {
         if (!self::schemaExists()) return '';
         if (!self::allowed()) return '';
         global $db;
         $data = self::orderData($oID);
         if (!$data) return '';
+        // In-house/installation job: no label panel at all.
+        if (self::isInhouseOrder($data)) return '';
         $o = $data['order'];
         $token = self::e($_SESSION['securityToken'] ?? '');
-        $formAction = zen_href_link(FILENAME_ORDERS, 'oID=' . (int)$oID . '&action=edit');
-        $quote = $_SESSION['jns_pl_quote_' . $oID] ?? null;
+        if ($formPage === null) $formPage = defined('FILENAME_ZENX_SHIPPING_QUEUE') ? FILENAME_ZENX_SHIPPING_QUEUE : FILENAME_ORDERS;
+        $formAction = zen_href_link($formPage, 'oID=' . (int)$oID);
+        $quote = $_SESSION['zenx_pl_quote_' . $oID] ?? null;
         $idem = bin2hex(random_bytes(16));
         // After Get Rates, keep the package values that were quoted.
         $formCount = (int)$data['pkg_count']; $formWeight = $data['weight']; $formDims = $data['dims'];
@@ -2616,45 +3285,50 @@ class JnsPrintLabelsManager
 #zenx-print-labels .btn-default:hover,#zenx-print-labels .btn-default:focus{background:#eaf1f8!important;color:#102a43!important}
 #zenx-print-labels .btn-primary{background:#1769c2!important;color:#fff!important;border-color:#1769c2!important}
 #zenx-print-labels .btn-danger{background:#b42318!important;color:#fff!important;border-color:#b42318!important}
-#zenx-print-labels .jns-pl-step{font-size:16px!important;font-weight:700!important;margin:14px 0 8px!important;color:#102a43!important}
-#zenx-print-labels .jns-pl-rates{display:flex!important;flex-direction:column!important;gap:8px!important;width:100%!important}
-#zenx-print-labels label.jns-pl-rate{display:flex!important;flex-direction:row!important;align-items:center!important;gap:10px!important;background:#fff!important;border:2px solid #b6c6d6!important;border-radius:8px!important;padding:12px 14px!important;font-size:16px!important;cursor:pointer!important;width:100%!important;box-sizing:border-box!important}
-#zenx-print-labels label.jns-pl-rate:has(input:checked){border-color:#1769c2!important;background:#eaf3fd!important}
-#zenx-print-labels .jns-pl-rate .jns-pl-cost{margin-left:auto!important;font-size:18px!important;font-weight:800!important;color:#102a43!important}
-#zenx-print-labels .jns-pl-buybar{position:sticky!important;bottom:0!important;z-index:50!important;display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:12px 18px!important;background:#102a43!important;border-radius:10px!important;padding:14px 16px!important;margin-top:12px!important;width:100%!important;box-sizing:border-box!important;box-shadow:0 -4px 18px rgba(16,42,67,.35)!important}
-#zenx-print-labels .jns-pl-buybar label{color:#fff!important;font-size:15px!important}
-#zenx-print-labels .jns-pl-buybar input[name="confirm_amount"]{font-weight:800!important;font-size:16px!important}
-#zenx-print-labels button.jns-pl-buy{font-size:19px!important;font-weight:800!important;padding:14px 28px!important;border-radius:10px!important;background:#1a9e4b!important;border:2px solid #147a39!important;color:#fff!important;cursor:pointer!important;margin-left:auto!important}
-#zenx-print-labels button.jns-pl-buy:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
-#zenx-print-labels button.jns-pl-getrates{font-size:16px!important;font-weight:700!important;padding:10px 22px!important}
-#zenx-print-labels .jns-pl-balance{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:10px 16px!important;background:#eaf3fd!important;border:2px solid #1769c2!important;border-radius:10px!important;padding:12px 14px!important;margin:10px 0!important}
-#zenx-print-labels .jns-pl-balance.low{background:#fff4e5!important;border-color:#d97706!important}
-#zenx-print-labels .jns-pl-balance .amt{font-size:22px!important;font-weight:800!important;color:#102a43!important}
-#zenx-print-labels .jns-pl-lowwarn{background:#fdecea!important;border:2px solid #b42318!important;color:#7a1a12!important;border-radius:8px!important;padding:10px 14px!important;font-weight:700!important;width:100%!important;box-sizing:border-box!important}
-#zenx-print-labels button.jns-pl-addfunds{font-size:16px!important;font-weight:800!important;padding:10px 20px!important;border-radius:8px!important;background:#1769c2!important;border:2px solid #0f4f94!important;color:#fff!important;cursor:pointer!important}
-#zenx-print-labels button.jns-pl-addfunds:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
-#zenx-print-labels td.jns-pl-action-cell{min-width:360px!important;vertical-align:middle!important}
-#zenx-print-labels .jns-pl-actions{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:8px!important}
-#zenx-print-labels .jns-pl-actions form{display:inline-flex!important;flex:0 0 auto!important;align-items:center!important;gap:0!important;margin:0!important}
-#zenx-print-labels .jns-pl-actions .btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;min-height:34px!important;padding:7px 14px!important;border-radius:7px!important;font-size:13px!important;font-weight:600!important;line-height:1.2!important;white-space:nowrap!important;box-shadow:none!important}
-#zenx-print-labels .jns-pl-actions .btn-danger{margin-left:14px!important}
-@media (max-width:900px){#zenx-print-labels td.jns-pl-action-cell{min-width:0!important}#zenx-print-labels .jns-pl-actions .btn-danger{margin-left:0!important}}
+#zenx-print-labels .zenx-pl-step{font-size:16px!important;font-weight:700!important;margin:14px 0 8px!important;color:#102a43!important}
+#zenx-print-labels .zenx-pl-rates{display:flex!important;flex-direction:column!important;gap:8px!important;width:100%!important}
+#zenx-print-labels label.zenx-pl-rate{display:flex!important;flex-direction:row!important;align-items:center!important;gap:10px!important;background:#fff!important;border:2px solid #b6c6d6!important;border-radius:8px!important;padding:12px 14px!important;font-size:16px!important;cursor:pointer!important;width:100%!important;box-sizing:border-box!important}
+#zenx-print-labels label.zenx-pl-rate:has(input:checked){border-color:#1769c2!important;background:#eaf3fd!important}
+#zenx-print-labels .zenx-pl-rate .zenx-pl-cost{margin-left:auto!important;font-size:18px!important;font-weight:800!important;color:#102a43!important}
+#zenx-print-labels .zenx-pl-buybar{position:sticky!important;bottom:0!important;z-index:50!important;display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:12px 18px!important;background:#102a43!important;border-radius:10px!important;padding:14px 16px!important;margin-top:12px!important;width:100%!important;box-sizing:border-box!important;box-shadow:0 -4px 18px rgba(16,42,67,.35)!important}
+#zenx-print-labels .zenx-pl-buybar label{color:#fff!important;font-size:15px!important}
+#zenx-print-labels .zenx-pl-buybar input[name="confirm_amount"]{font-weight:800!important;font-size:16px!important}
+#zenx-print-labels button.zenx-pl-buy{font-size:19px!important;font-weight:800!important;padding:14px 28px!important;border-radius:10px!important;background:#1a9e4b!important;border:2px solid #147a39!important;color:#fff!important;cursor:pointer!important;margin-left:auto!important}
+#zenx-print-labels button.zenx-pl-buy:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
+#zenx-print-labels button.zenx-pl-getrates{font-size:16px!important;font-weight:700!important;padding:10px 22px!important}
+#zenx-print-labels .zenx-pl-balance{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:10px 16px!important;background:#eaf3fd!important;border:2px solid #1769c2!important;border-radius:10px!important;padding:12px 14px!important;margin:10px 0!important}
+#zenx-print-labels .zenx-pl-balance.low{background:#fff4e5!important;border-color:#d97706!important}
+#zenx-print-labels .zenx-pl-balance .amt{font-size:22px!important;font-weight:800!important;color:#102a43!important}
+#zenx-print-labels .zenx-pl-lowwarn{background:#fdecea!important;border:2px solid #b42318!important;color:#7a1a12!important;border-radius:8px!important;padding:10px 14px!important;font-weight:700!important;width:100%!important;box-sizing:border-box!important}
+#zenx-print-labels button.zenx-pl-addfunds{font-size:16px!important;font-weight:800!important;padding:10px 20px!important;border-radius:8px!important;background:#1769c2!important;border:2px solid #0f4f94!important;color:#fff!important;cursor:pointer!important}
+#zenx-print-labels button.zenx-pl-addfunds:disabled{background:#8fa6b8!important;border-color:#8fa6b8!important;cursor:not-allowed!important}
+#zenx-print-labels td.zenx-pl-action-cell{min-width:360px!important;vertical-align:middle!important}
+#zenx-print-labels .zenx-pl-actions{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:8px!important}
+#zenx-print-labels .zenx-pl-actions form{display:inline-flex!important;flex:0 0 auto!important;align-items:center!important;gap:0!important;margin:0!important}
+#zenx-print-labels .zenx-pl-actions .btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;min-height:34px!important;padding:7px 14px!important;border-radius:7px!important;font-size:13px!important;font-weight:600!important;line-height:1.2!important;white-space:nowrap!important;box-shadow:none!important}
+#zenx-print-labels .zenx-pl-actions .btn-danger{margin-left:14px!important}
+@media (max-width:900px){#zenx-print-labels td.zenx-pl-action-cell{min-width:0!important}#zenx-print-labels .zenx-pl-actions .btn-danger{margin-left:0!important}}
 </style>';
         $h .= '<div id="zenx-print-labels" style="border:1px solid #b6c6d6;border-radius:8px;padding:14px;margin:16px 0;background:#f4f8fc">';
         $h .= '<h3 style="margin-top:0">zenX Shipping Labels' . (self::demoMode() ? ' <span style="color:#b00">(DEMO MODE - no real labels)</span>' : '') . '</h3>';
-        if (!empty($_SESSION['jns_pl_flash_' . $oID])) {
-            $flash = $_SESSION['jns_pl_flash_' . $oID];
-            unset($_SESSION['jns_pl_flash_' . $oID]);
+        if (!empty($_SESSION['zenx_pl_flash_' . $oID])) {
+            $flash = $_SESSION['zenx_pl_flash_' . $oID];
+            unset($_SESSION['zenx_pl_flash_' . $oID]);
             $okFlash = !empty($flash['ok']);
             $h .= '<p style="border:2px solid ' . ($okFlash ? '#1a9e4b' : '#b42318') . ';background:' .
                 ($okFlash ? '#e9f9ef' : '#fdecea') . ';border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600">' .
                 self::e($flash['message'] ?? '') . '</p>';
         }
         $statusName = self::orderStatusName((int)($o['orders_status'] ?? 0));
+        $paymentHold = self::paymentHoldReason($o);
         $isShipped = self::isShippedOrder($o);
         $creatorOverride = self::creatorOverride($oID);
-        $hideCreator = $isShipped && !$creatorOverride;
-        if ($isShipped) {
+        $hideCreator = $paymentHold !== '' || ($isShipped && !$creatorOverride);
+        if ($paymentHold !== '') {
+            $h .= '<p style="border:2px solid #b42318;background:#fdecea;border-radius:8px;padding:10px 14px;font-size:15px;font-weight:700">' .
+                self::e($paymentHold) . ' Label and freight creation are blocked while this hold is on.</p>';
+        }
+        if ($isShipped && $paymentHold === '') {
             $h .= '<p style="border:2px solid #1769c2;background:#eaf3fd;border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600">' .
                 'Already shipped — order status: <strong>' . self::e($statusName !== '' ? $statusName : 'Shipped') . '</strong>. ' .
                 ($hideCreator
@@ -2663,7 +3337,7 @@ class JnsPrintLabelsManager
             if (self::adminProfile() === 1) {
                 $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="margin:0 0 10px">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                    '<input type="hidden" name="jns_pl_action" value="' . ($hideCreator ? 'show_creator' : 'hide_creator') . '">' .
+                    '<input type="hidden" name="zenx_pl_action" value="' . ($hideCreator ? 'show_creator' : 'hide_creator') . '">' .
                     '<button type="submit" class="btn btn-default">' .
                     ($hideCreator ? 'Create another label (Superuser override)' : 'Hide label creator again') .
                     '</button></form>';
@@ -2678,7 +3352,7 @@ class JnsPrintLabelsManager
         $fundedCarriers = array_values(array_filter($balInfo['carriers'] ?? [], static function ($c) {
             return !empty($c['requires_funded']);
         }));
-        $h .= '<div class="jns-pl-balance' . ($isLow ? ' low' : '') . '">';
+        $h .= '<div class="zenx-pl-balance' . ($isLow ? ' low' : '') . '">';
         if (!$balInfo['ok']) {
             $h .= '<span><strong>ShipStation Balance:</strong> could not read (' . self::e($balInfo['error']) . ')</span>';
         } elseif ($balAmt === null) {
@@ -2690,13 +3364,13 @@ class JnsPrintLabelsManager
         }
         if ($fundedCarriers) {
             $fundIdem = bin2hex(random_bytes(16));
-            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" id="jns-pl-funds-form" style="margin:0">';
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" id="zenx-pl-funds-form" style="margin:0">';
             $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
-            $h .= '<input type="hidden" name="jns_pl_action" value="add_funds">';
+            $h .= '<input type="hidden" name="zenx_pl_action" value="add_funds">';
             $h .= '<input type="hidden" name="idem" value="' . $fundIdem . '">';
-            $h .= '<label>Add funds $ <input type="number" step="0.01" min="10" max="500" name="funds_amount" id="jns-pl-funds-amount" value="25.00" style="width:90px"></label>';
+            $h .= '<label>Add funds $ <input type="number" step="0.01" min="10" max="500" name="funds_amount" id="zenx-pl-funds-amount" value="25.00" style="width:90px"></label>';
             if (count($fundedCarriers) > 1) {
-                $h .= '<label>To <select name="funds_carrier_id" id="jns-pl-funds-carrier">';
+                $h .= '<label>To <select name="funds_carrier_id" id="zenx-pl-funds-carrier">';
                 foreach ($fundedCarriers as $fc) {
                     $h .= '<option value="' . self::e($fc['carrier_id']) . '">' . self::e($fc['name']) .
                         ($fc['balance'] !== null ? ' ($' . number_format((float)$fc['balance'], 2) . ')' : '') . '</option>';
@@ -2705,15 +3379,15 @@ class JnsPrintLabelsManager
             } else {
                 $h .= '<input type="hidden" name="funds_carrier_id" value="' . self::e($fundedCarriers[0]['carrier_id']) . '">';
             }
-            $h .= '<input type="hidden" name="confirm_funds_amount" id="jns-pl-funds-confirm-amount" value="25.00">';
-            $h .= '<label><input type="checkbox" name="confirm_funds" id="jns-pl-funds-confirm" value="1"> Charge payment method on file</label>';
-            $h .= '<button type="submit" class="jns-pl-addfunds" id="jns-pl-addfunds-btn" disabled>Add Funds</button>';
+            $h .= '<input type="hidden" name="confirm_funds_amount" id="zenx-pl-funds-confirm-amount" value="25.00">';
+            $h .= '<label><input type="checkbox" name="confirm_funds" id="zenx-pl-funds-confirm" value="1"> Charge payment method on file</label>';
+            $h .= '<button type="submit" class="zenx-pl-addfunds" id="zenx-pl-addfunds-btn" disabled>Add Funds</button>';
             $h .= '</form>';
             $h .= '<small style="flex:0 0 100%">Min $10, max $500. This charges the payment method on file in ShipStation' .
                 (!empty($balInfo['demo']) ? ' — DEMO mode: no real charge' : '') .
                 '. If ShipStation has not enabled API add-funds for this account, use ' .
                 '<a href="' . self::e(self::fundsUrl()) . '" target="_blank" rel="noopener">ShipStation Payments &amp; Subscription</a>.</small>';
-            $h .= '<script>(function(){var a=document.getElementById("jns-pl-funds-amount"),c=document.getElementById("jns-pl-funds-confirm"),h=document.getElementById("jns-pl-funds-confirm-amount"),b=document.getElementById("jns-pl-addfunds-btn");function sync(){var v=parseFloat(a.value||"0");h.value=isNaN(v)?"":v.toFixed(2);b.disabled=!(c.checked&&v>=10&&v<=500);b.textContent="Add Funds"+(v>0?" — $"+v.toFixed(2):"");}a.addEventListener("input",sync);c.addEventListener("change",sync);sync();})();</script>';
+            $h .= '<script>(function(){var a=document.getElementById("zenx-pl-funds-amount"),c=document.getElementById("zenx-pl-funds-confirm"),h=document.getElementById("zenx-pl-funds-confirm-amount"),b=document.getElementById("zenx-pl-addfunds-btn");function sync(){var v=parseFloat(a.value||"0");h.value=isNaN(v)?"":v.toFixed(2);b.disabled=!(c.checked&&v>=10&&v<=500);b.textContent="Add Funds"+(v>0?" — $"+v.toFixed(2):"");}a.addEventListener("input",sync);c.addEventListener("change",sync);sync();})();</script>';
         }
         $h .= '</div>';
         } // end balance/add-funds (hidden on shipped orders)
@@ -2722,11 +3396,11 @@ class JnsPrintLabelsManager
             ($data['ship_method'] ? '<br>Customer chose: ' . self::e(strip_tags($data['ship_method'])) : '') . '</p>';
 
         if (self::isPoBox($o)) {
-            $h .= '<p class="jns-pl-lowwarn">PO Box address — UPS does not deliver to PO Boxes, so UPS rates are hidden. Use FedEx or USPS.</p>';
+            $h .= '<p class="zenx-pl-lowwarn">PO Box address — UPS does not deliver to PO Boxes, so UPS rates are hidden. Use FedEx or USPS.</p>';
         }
         if (!$hideCreator) {
         // Quote form
-        $h .= '<p class="jns-pl-step">Step 1 — Package &amp; Get Rates</p>';
+        $h .= '<p class="zenx-pl-step">Step 1 — Package &amp; Get Rates</p>';
         if (!empty($data['pkg_label'])) {
             $h .= '<p style="margin:0 0 8px">Prefilled from order: <strong>' . (int)$data['pkg_count'] . ' package(s), ' .
                 self::e($data['pkg_label']) . ' ' . self::e($data['dims'][0]) . 'x' . self::e($data['dims'][1]) . 'x' . self::e($data['dims'][2]) .
@@ -2734,8 +3408,29 @@ class JnsPrintLabelsManager
         }
         $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
         $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
-        $h .= '<input type="hidden" name="jns_pl_action" value="quote">';
-        $h .= '<label>Package type <select name="pkg_type" id="jns-pl-pkg-type">';
+        $h .= '<input type="hidden" name="zenx_pl_action" value="quote">';
+        $plLocations = self::shipFromLocations($data);
+        $plOriginSel = (string)($quote['origin'] ?? self::defaultShipFromKey($data, $plLocations));
+        if (!isset($plLocations[$plOriginSel])) $plOriginSel = 'store';
+        $h .= '<label style="flex:0 0 100%">Ship from <select name="pkg_origin" style="max-width:560px">';
+        $plGroup = null;
+        foreach ($plLocations as $locKey => $locAddr) {
+            $grp = $locAddr['group'] ?? 'Vendor locations';
+            if ($grp !== $plGroup) {
+                if ($plGroup !== null) $h .= '</optgroup>';
+                $h .= '<optgroup label="' . self::e($grp) . '">';
+                $plGroup = $grp;
+            }
+            $h .= '<option value="' . self::e($locKey) . '"' .
+                ($locKey === $plOriginSel ? ' selected' : '') . '>' .
+                self::e($locAddr['label']) . '</option>';
+        }
+        if ($plGroup !== null) $h .= '</optgroup>';
+        $h .= '</select></label>';
+        $h .= '<small style="flex:0 0 100%">Rates and the label use this ship-from address. ' .
+            'Add your own in Tools &gt; zenX Shipping Labels &gt; Ship-From; vendor locations come from your vendor origins. ' .
+            'Changing ship-from after quoting means getting rates again.</small>';
+        $h .= '<label>Package type <select name="pkg_type" id="zenx-pl-pkg-type">';
         foreach (self::packageTypes() as $ptCode => $pt) {
             $h .= '<option value="' . self::e($ptCode) . '"' .
                 ($ptCode === $formPkgType ? ' selected' : '') .
@@ -2745,14 +3440,14 @@ class JnsPrintLabelsManager
         $h .= '</select></label> ';
         $h .= '<label>Packages <input type="number" name="pkg_count" value="' . $formCount . '" min="1" max="20" style="width:60px"></label> ';
         $h .= '<label>Weight lb each <input type="number" step="0.01" name="pkg_weight" value="' . self::e($formWeight) . '" style="width:80px"></label> ';
-        $h .= '<label>L <input type="number" step="0.1" name="pkg_length" id="jns-pl-pkg-l" value="' . self::e($formDims[0]) . '" style="width:60px"></label> ';
-        $h .= '<label>W <input type="number" step="0.1" name="pkg_width" id="jns-pl-pkg-w" value="' . self::e($formDims[1]) . '" style="width:60px"></label> ';
-        $h .= '<label>H <input type="number" step="0.1" name="pkg_height" id="jns-pl-pkg-h" value="' . self::e($formDims[2]) . '" style="width:60px"></label> ';
-        $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Rates</button>';
+        $h .= '<label>L <input type="number" step="0.1" name="pkg_length" id="zenx-pl-pkg-l" value="' . self::e($formDims[0]) . '" style="width:60px"></label> ';
+        $h .= '<label>W <input type="number" step="0.1" name="pkg_width" id="zenx-pl-pkg-w" value="' . self::e($formDims[1]) . '" style="width:60px"></label> ';
+        $h .= '<label>H <input type="number" step="0.1" name="pkg_height" id="zenx-pl-pkg-h" value="' . self::e($formDims[2]) . '" style="width:60px"></label> ';
+        $h .= '<button type="submit" class="btn btn-primary zenx-pl-getrates">Get Rates</button>';
         $h .= '<small style="flex:0 0 100%">USPS Flat Rate = fixed Priority Mail price up to 70 lb in the actual USPS Flat Rate envelope/box ' .
             '(e.g. Padded Envelope). Pick the packaging you will really use; dimensions fill in automatically. ' .
             'Flat Rate options also appear in the rate list below with their package name.</small></form>';
-        $h .= '<script>(function(){var t=document.getElementById("jns-pl-pkg-type");if(!t)return;var f=[document.getElementById("jns-pl-pkg-l"),document.getElementById("jns-pl-pkg-w"),document.getElementById("jns-pl-pkg-h")];function sync(){var o=t.options[t.selectedIndex];var d=o&&o.dataset?o.dataset.dims:null;f.forEach(function(el,i){if(!el)return;if(d){el.value=d.split(",")[i];el.readOnly=true;}else{el.readOnly=false;}});}t.addEventListener("change",sync);sync();})();</script>';
+        $h .= '<script>(function(){var t=document.getElementById("zenx-pl-pkg-type");if(!t)return;var f=[document.getElementById("zenx-pl-pkg-l"),document.getElementById("zenx-pl-pkg-w"),document.getElementById("zenx-pl-pkg-h")];function sync(){var o=t.options[t.selectedIndex];var d=o&&o.dataset?o.dataset.dims:null;f.forEach(function(el,i){if(!el)return;if(d){el.value=d.split(",")[i];el.readOnly=true;}else{el.readOnly=false;}});}t.addEventListener("change",sync);sync();})();</script>';
         if (!$quote || empty($quote['rates'])) {
             $h .= '<p style="margin:10px 0 0;color:#43586b">After you click <strong>Get Rates</strong>, the services, exact cost, and a big <strong>Buy &amp; Print Label</strong> button appear right here.</p>';
         }
@@ -2805,46 +3500,49 @@ class JnsPrintLabelsManager
             }
             $selAmt = number_format((float)($rates[$selIdx]['shipping_amount']['amount'] ?? 0), 2, '.', '');
             $selSvc = self::rateDisplayName($rates[$selIdx]);
-            $h .= '<p class="jns-pl-step">Step 2 — Pick a service, confirm cost, Buy &amp; Print</p>';
-            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="jns-pl-buy-form">';
+            $h .= '<p class="zenx-pl-step">Step 2 — Pick a service, confirm cost, Buy &amp; Print</p>';
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="zenx-pl-buy-form">';
             $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
-            $h .= '<input type="hidden" name="jns_pl_action" value="buy">';
+            $h .= '<input type="hidden" name="zenx_pl_action" value="buy">';
             $h .= '<input type="hidden" name="idem" value="' . $idem . '">';
             $h .= '<input type="hidden" name="print_now" value="1">';
-            $h .= '<div class="jns-pl-rates">';
+            $h .= '<input type="hidden" name="pkg_origin" value="' . self::e($quote['origin'] ?? 'store') . '">';
+            $h .= '<p style="margin:0 0 8px">Ship from: <strong>' .
+                self::e($quote['origin_label'] ?? 'Store') . '</strong></p>';
+            $h .= '<div class="zenx-pl-rates">';
             foreach ($rates as $i => $rate) {
                 $amt = (float)($rate['shipping_amount']['amount'] ?? 0);
                 $svc = self::rateDisplayName($rate);
-                $h .= '<label class="jns-pl-rate"><input type="radio" name="rate_id" value="' . self::e($rate['rate_id']) . '"' .
+                $h .= '<label class="zenx-pl-rate"><input type="radio" name="rate_id" value="' . self::e($rate['rate_id']) . '"' .
                     ($i === $selIdx ? ' checked' : '') . ' data-amount="' . number_format($amt, 2, '.', '') .
                     '" data-service="' . self::e($svc) . '" data-requires="' .
                     (!empty($rate['_requires_funded']) ? '1' : '0') . '" data-balance="' .
                     (isset($rate['_balance']) && $rate['_balance'] !== null ? number_format((float)$rate['_balance'], 2, '.', '') : '') .
                     '"> <span>' . self::e($svc) .
                     (!empty($rate['delivery_days']) ? ' <small>(' . (int)$rate['delivery_days'] . ' days)</small>' : '') .
-                    '</span><span class="jns-pl-cost">$' . number_format($amt, 2) . '</span></label>';
+                    '</span><span class="zenx-pl-cost">$' . number_format($amt, 2) . '</span></label>';
             }
             $h .= '</div>';
-            $h .= '<div class="jns-pl-buybar">';
-            $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_amount" id="jns-pl-amount" value="' . $selAmt . '" readonly style="width:90px"></label>';
-            $h .= '<label><input type="checkbox" name="confirm_cost" id="jns-pl-confirm" value="1"> Yes, buy this label</label>';
+            $h .= '<div class="zenx-pl-buybar">';
+            $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_amount" id="zenx-pl-amount" value="' . $selAmt . '" readonly style="width:90px"></label>';
+            $h .= '<label><input type="checkbox" name="confirm_cost" id="zenx-pl-confirm" value="1"> Yes, buy this label</label>';
             $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark order shipped</label>';
             $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking to customer</label>';
             $h .= self::printLayoutPicker();
             $selRate = $rates[$selIdx];
             $selLow = !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
                 $selRate['_balance'] !== null && (float)$selRate['_balance'] < (float)$selAmt;
-            $h .= '<div class="jns-pl-lowwarn" id="jns-pl-lowwarn"' . ($selLow ? '' : ' style="display:none"') . '>' .
+            $h .= '<div class="zenx-pl-lowwarn" id="zenx-pl-lowwarn"' . ($selLow ? '' : ' style="display:none"') . '>' .
                 ($selLow ? 'ShipStation Balance $' . number_format((float)$selRate['_balance'], 2) .
                     ' is below this label cost $' . number_format((float)$selAmt, 2) . '. Add funds above, then buy.' : '') . '</div>';
-            $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-buy-btn" disabled>Buy &amp; Print Label — $' . $selAmt . '</button>';
+            $h .= '<button type="submit" class="zenx-pl-buy" id="zenx-pl-buy-btn" disabled>Buy &amp; Print Label — $' . $selAmt . '</button>';
             $h .= '</div>';
-            $h .= '<p style="margin:8px 0 0;color:#43586b">Tick <strong>“Yes, buy this label”</strong> to enable the green button. The label PDF opens in a new tab — preview it there before printing. <strong>Print layout:</strong> 4x6 for a label printer, or a Letter layout to print the 4x6 label at actual size on letter paper (centered / top center / top left, dashed cut guide). Either way print <strong>Actual size / 100%</strong>, <strong>Fit to page OFF</strong>. Selected: <strong id="jns-pl-sel-svc">' . self::e($selSvc) . '</strong></p>';
+            $h .= '<p style="margin:8px 0 0;color:#43586b">Tick <strong>“Yes, buy this label”</strong> to enable the green button. The label PDF opens in a new tab — preview it there before printing. <strong>Print layout:</strong> 4x6 for a label printer, or a Letter layout to print the 4x6 label at actual size on letter paper (centered / top center / top left, dashed cut guide). Either way print <strong>Actual size / 100%</strong>, <strong>Fit to page OFF</strong>. Selected: <strong id="zenx-pl-sel-svc">' . self::e($selSvc) . '</strong></p>';
             if (!empty($quote['errors'])) {
                 $h .= '<p style="margin:8px 0 0;color:#8a5a00;font-size:13px">Some carriers could not quote: ' .
                     self::e(implode(' ', array_slice($quote['errors'], 0, 3))) . '</p>';
             }
-            $h .= '<script>(function(){var amt=document.getElementById("jns-pl-amount"),btn=document.getElementById("jns-pl-buy-btn"),chk=document.getElementById("jns-pl-confirm"),svc=document.getElementById("jns-pl-sel-svc");function sync(){var r=document.querySelector("#zenx-print-labels input[name=rate_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Buy & Print Label \u2014 $"+Number(r.dataset.amount).toFixed(2);if(svc)svc.textContent=r.dataset.service;}var low=r&&r.dataset.requires==="1"&&r.dataset.balance!==""&&parseFloat(r.dataset.balance)<parseFloat(r.dataset.amount);var w=document.getElementById("jns-pl-lowwarn");if(w){w.style.display=low?"block":"none";if(low)w.textContent="ShipStation Balance $"+Number(r.dataset.balance).toFixed(2)+" is below this label cost $"+Number(r.dataset.amount).toFixed(2)+". Add funds above, then buy.";}btn.disabled=!chk.checked||low;}document.querySelectorAll("#zenx-print-labels input[name=rate_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
+            $h .= '<script>(function(){var amt=document.getElementById("zenx-pl-amount"),btn=document.getElementById("zenx-pl-buy-btn"),chk=document.getElementById("zenx-pl-confirm"),svc=document.getElementById("zenx-pl-sel-svc");function sync(){var r=document.querySelector("#zenx-print-labels input[name=rate_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Buy & Print Label \u2014 $"+Number(r.dataset.amount).toFixed(2);if(svc)svc.textContent=r.dataset.service;}var low=r&&r.dataset.requires==="1"&&r.dataset.balance!==""&&parseFloat(r.dataset.balance)<parseFloat(r.dataset.amount);var w=document.getElementById("zenx-pl-lowwarn");if(w){w.style.display=low?"block":"none";if(low)w.textContent="ShipStation Balance $"+Number(r.dataset.balance).toFixed(2)+" is below this label cost $"+Number(r.dataset.amount).toFixed(2)+". Add funds above, then buy.";}btn.disabled=!chk.checked||low;}document.querySelectorAll("#zenx-print-labels input[name=rate_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
             $h .= '</form>';
         }
 
@@ -2853,7 +3551,7 @@ class JnsPrintLabelsManager
         // ---- Freight (LTL) booking ----
         if (self::setting('freight_enabled', '1') === '1' || $hideCreator) {
             if (!$hideCreator) {
-            $frQuote = $_SESSION['jns_pl_freight_quote_' . $oID] ?? null;
+            $frQuote = $_SESSION['zenx_pl_freight_quote_' . $oID] ?? null;
             $frForm = $frQuote['freight']['form'] ?? null;
             $frDefaults = $data['freight'];
             $frDelivery = $frQuote['freight']['delivery_type'] ??
@@ -2870,12 +3568,25 @@ class JnsPrintLabelsManager
             $h .= '<p style="margin:0 0 8px;color:#43586b">Pallet freight through your ShipStation freight provider (Worldwide Express/Unishippers). ' .
                 'Get rates, pick a carrier, confirm the exact cost, then book — BOL/pallet documents, PRO and pickup confirmation are saved here.</p>';
             if (self::isPoBox($o)) {
-                $h .= '<p class="jns-pl-lowwarn">PO Box address — freight cannot deliver to a PO Box. Use Terminal pickup or a street address.</p>';
+                $h .= '<p class="zenx-pl-lowwarn">PO Box address — freight cannot deliver to a PO Box. Use Terminal pickup or a street address.</p>';
             }
-            $h .= '<p class="jns-pl-step">Freight Step 1 — Pallet &amp; Get Freight Rates</p>';
+            $h .= '<p class="zenx-pl-step">Freight Step 1 — Pallet &amp; Get Freight Rates</p>';
             $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
             $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
-            $h .= '<input type="hidden" name="jns_pl_action" value="freight_quote">';
+            $h .= '<input type="hidden" name="zenx_pl_action" value="freight_quote">';
+            $frOrigins = self::shipFromLocations($data);
+            $frOriginSel = (string)$frVal('origin', self::freightDefaultOriginKey($data, $frOrigins));
+            if (!isset($frOrigins[$frOriginSel])) $frOriginSel = 'store';
+            $h .= '<label>Ship from (BOL pickup) <select name="fr_origin" style="max-width:520px">';
+            foreach ($frOrigins as $originKey => $originAddr) {
+                $h .= '<option value="' . self::e($originKey) . '"' .
+                    ($originKey === $frOriginSel ? ' selected' : '') . '>' .
+                    self::e($originAddr['label']) . '</option>';
+            }
+            $h .= '</select></label> ';
+            $h .= '<small style="flex:0 0 100%">Freight rates and the BOL pickup use this ship-from address. ' .
+                'It defaults to the vendor origin for this order\'s products (from Tools &gt; zenX Shipping &gt; Vendor ship-from origins); ' .
+                'change it here, then click Get Freight Rates again.</small>';
             $h .= '<label>Pallets <input type="number" name="fr_pallets" value="' . (int)$frVal('pallets', $frDefaults['pallets']) . '" min="1" max="20" style="width:60px"></label> ';
             $h .= '<label>Total weight lb <input type="number" step="0.01" name="fr_weight" value="' . self::e($frVal('total_weight', $frDefaults['total_weight'])) . '" style="width:90px"></label> ';
             $h .= '<label>L <input type="number" step="0.1" name="fr_length" value="' . self::e($frVal('length', $frDefaults['dims'][0])) . '" style="width:60px"></label> ';
@@ -2889,8 +3600,8 @@ class JnsPrintLabelsManager
             }
             $h .= '</select></label> ';
             $h .= '<label>NMFC <input type="text" name="fr_nmfc" value="' . self::e($frVal('nmfc', $frDefaults['nmfc'])) . '" style="width:110px" placeholder="optional"></label> ';
-            $h .= '<label>Description <input type="text" name="fr_description" value="' . self::e($frVal('description', 'Flooring / building materials')) . '" style="width:240px"></label> ';
-            $h .= '<label>Delivery type <select name="fr_delivery_type" id="jns-pl-fr-delivery">';
+            $h .= '<label>Description <input type="text" name="fr_description" value="' . self::e($frVal('description', 'General merchandise')) . '" style="width:240px"></label> ';
+            $h .= '<label>Delivery type <select name="fr_delivery_type" id="zenx-pl-fr-delivery">';
             foreach (self::freightDeliveryTypes() as $key => $type) {
                 $h .= '<option value="' . $key . '"' . ($key === $frDelivery ? ' selected' : '') . '>' . self::e($type[0]) . '</option>';
             }
@@ -2906,42 +3617,44 @@ class JnsPrintLabelsManager
             }
             $h .= '<label><input type="checkbox" name="fr_stackable" value="1"' .
                 (!empty($frVal('stackable', false)) ? ' checked' : '') . '> Stackable</label> ';
-            $h .= '<button type="submit" class="btn btn-primary jns-pl-getrates">Get Freight Rates</button></form>';
+            $h .= '<button type="submit" class="btn btn-primary zenx-pl-getrates">Get Freight Rates</button></form>';
             if (!$frQuote || empty($frQuote['offers'])) {
                 $h .= '<p style="margin:10px 0 0;color:#43586b">After <strong>Get Freight Rates</strong>, carrier offers, pickup date, exact cost and a big <strong>Book Freight</strong> button appear here. Nothing is booked until you confirm.</p>';
             } else {
                 $offers = $frQuote['offers'];
                 $selAmt = number_format((float)($offers[0]['total_charges'] ?? 0), 2, '.', '');
-                $h .= '<p class="jns-pl-step">Freight Step 2 — Pick a carrier, set pickup, confirm cost, Book</p>';
-                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="jns-pl-freight-book-form">';
+                $h .= '<p class="zenx-pl-step">Freight Step 2 — Pick a carrier, set pickup, confirm cost, Book</p>';
+                $h .= '<p style="margin:0 0 8px;color:#43586b">BOL ship-from (pickup): <strong>' .
+                    self::e($frQuote['freight']['form']['origin_label'] ?? 'Store') . '</strong></p>';
+                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="zenx-pl-freight-book-form">';
                 $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
-                $h .= '<input type="hidden" name="jns_pl_action" value="freight_book">';
+                $h .= '<input type="hidden" name="zenx_pl_action" value="freight_book">';
                 $h .= '<input type="hidden" name="idem" value="' . bin2hex(random_bytes(16)) . '">';
                 $h .= '<input type="hidden" name="print_now" value="1">';
-                $h .= '<div class="jns-pl-rates">';
+                $h .= '<div class="zenx-pl-rates">';
                 foreach ($offers as $i => $offer) {
                     $amt = (float)($offer['total_charges'] ?? 0);
                     $svc = trim((string)($offer['carrier_name'] ?? 'Freight') . ' ' . (string)($offer['service_name'] ?? 'LTL'));
-                    $h .= '<label class="jns-pl-rate"><input type="radio" name="offer_id" value="' . self::e($offer['offer_id']) . '"' .
+                    $h .= '<label class="zenx-pl-rate"><input type="radio" name="offer_id" value="' . self::e($offer['offer_id']) . '"' .
                         ($i === 0 ? ' checked' : '') . ' data-amount="' . number_format($amt, 2, '.', '') .
                         '" data-service="' . self::e($svc) . '"> <span>' . self::e($svc) .
                         (!empty($offer['transit_days']) ? ' <small>(' . (int)$offer['transit_days'] . ' transit days)</small>' : '') .
                         (!empty($offer['estimated_delivery_date']) ? ' <small>ETA ' . self::e(substr((string)$offer['estimated_delivery_date'], 0, 10)) . '</small>' : '') .
-                        '</span><span class="jns-pl-cost">$' . number_format($amt, 2) . '</span></label>';
+                        '</span><span class="zenx-pl-cost">$' . number_format($amt, 2) . '</span></label>';
                 }
                 $h .= '</div>';
                 $h .= '<label>Pickup date <input type="date" name="fr_pickup_date" value="' . self::nextWeekday() . '"></label> ';
                 $h .= '<label>Ready <input type="time" name="fr_ready_time" value="' . self::e(self::setting('freight_ready_time', '09:00')) . '"></label> ';
                 $h .= '<label>Close <input type="time" name="fr_close_time" value="' . self::e(self::setting('freight_close_time', '15:00')) . '"></label> ';
-                $h .= '<div class="jns-pl-buybar">';
-                $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_freight_amount" id="jns-pl-fr-amount" value="' . $selAmt . '" readonly style="width:100px"></label>';
-                $h .= '<label><input type="checkbox" name="confirm_freight_cost" id="jns-pl-fr-confirm" value="1"> Yes, book this freight</label>';
+                $h .= '<div class="zenx-pl-buybar">';
+                $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_freight_amount" id="zenx-pl-fr-amount" value="' . $selAmt . '" readonly style="width:100px"></label>';
+                $h .= '<label><input type="checkbox" name="confirm_freight_cost" id="zenx-pl-fr-confirm" value="1"> Yes, book this freight</label>';
                 $h .= '<label><input type="checkbox" name="fr_mark_shipped" value="1" checked> Mark order shipped</label>';
                 $h .= '<label><input type="checkbox" name="fr_notify_tracking" value="1" checked> Email tracking to customer</label>';
-                $h .= '<button type="submit" class="jns-pl-buy" id="jns-pl-fr-book-btn" disabled>Book Freight — $' . $selAmt . '</button>';
+                $h .= '<button type="submit" class="zenx-pl-buy" id="zenx-pl-fr-book-btn" disabled>Book Freight — $' . $selAmt . '</button>';
                 $h .= '</div>';
                 $h .= '<p style="margin:8px 0 0;color:#43586b">Booking dispatches the carrier and charges the freight account. BOL opens in a new tab. Print BOL + pallet labels for the driver.</p>';
-                $h .= '<script>(function(){var amt=document.getElementById("jns-pl-fr-amount"),btn=document.getElementById("jns-pl-fr-book-btn"),chk=document.getElementById("jns-pl-fr-confirm");function sync(){var r=document.querySelector("#zenx-print-labels input[name=offer_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Book Freight \u2014 $"+Number(r.dataset.amount).toFixed(2);}btn.disabled=!chk.checked;}document.querySelectorAll("#zenx-print-labels input[name=offer_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
+                $h .= '<script>(function(){var amt=document.getElementById("zenx-pl-fr-amount"),btn=document.getElementById("zenx-pl-fr-book-btn"),chk=document.getElementById("zenx-pl-fr-confirm");function sync(){var r=document.querySelector("#zenx-print-labels input[name=offer_id]:checked");if(r){amt.value=r.dataset.amount;btn.textContent="Book Freight \u2014 $"+Number(r.dataset.amount).toFixed(2);}btn.disabled=!chk.checked;}document.querySelectorAll("#zenx-print-labels input[name=offer_id]").forEach(function(r){r.addEventListener("change",sync);});chk.addEventListener("change",sync);sync();})();</script>';
                 $h .= '</form>';
             }
             } // end freight creator (hidden on shipped orders)
@@ -2964,21 +3677,21 @@ class JnsPrintLabelsManager
                     $h .= '<tr><td>' . self::e(substr($row['created_at'], 0, 16)) . '</td><td>' . self::e($row['service']) .
                         '</td><td>' . self::e($row['bol_number']) . '</td><td>' . self::e($row['pro_number'] ?: 'pending') .
                         '</td><td>' . self::e($row['pickup_date']) . '</td><td>$' . number_format((float)$row['cost'], 2) .
-                        '</td><td>' . self::e($row['status']) . '</td><td class="jns-pl-action-cell"><div class="jns-pl-actions">';
+                        '</td><td>' . self::e($row['status']) . '</td><td class="zenx-pl-action-cell"><div class="zenx-pl-actions">';
                     $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                        '<input type="hidden" name="jns_pl_action" value="freight_reprint">' .
+                        '<input type="hidden" name="zenx_pl_action" value="freight_reprint">' .
                         '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
                         '<button type="submit" class="btn btn-default btn-xs">Print BOL</button></form> ';
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                        '<input type="hidden" name="jns_pl_action" value="freight_refresh">' .
+                        '<input type="hidden" name="zenx_pl_action" value="freight_refresh">' .
                         '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
                         '<button type="submit" class="btn btn-default btn-xs">Refresh PRO</button></form> ';
                     if ($row['status'] !== 'cancelled') {
                         $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline" onsubmit="return confirm(\'Cancel this freight booking with the carrier?\')">' .
                             '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                            '<input type="hidden" name="jns_pl_action" value="freight_cancel">' .
+                            '<input type="hidden" name="zenx_pl_action" value="freight_cancel">' .
                             '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
                             '<button type="submit" class="btn btn-danger btn-xs">Cancel Freight</button></form>';
                     }
@@ -3001,11 +3714,11 @@ class JnsPrintLabelsManager
         $h .= '<h4>Tracking</h4>';
         $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
             '<input type="hidden" name="securityToken" value="' . $token . '">' .
-            '<input type="hidden" name="jns_pl_action" value="poll_tracking">' .
+            '<input type="hidden" name="zenx_pl_action" value="poll_tracking">' .
             '<button type="submit" class="btn btn-default btn-xs">Refresh tracking for this order</button></form> ';
         $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline-flex;gap:6px;align-items:center">' .
             '<input type="hidden" name="securityToken" value="' . $token . '">' .
-            '<input type="hidden" name="jns_pl_action" value="import_tracking">' .
+            '<input type="hidden" name="zenx_pl_action" value="import_tracking">' .
             '<input type="text" name="import_tracking_number" placeholder="Tracking # bought in ShipStation" style="width:260px">' .
             '<button type="submit" class="btn btn-default btn-xs">Import tracking from ShipStation</button></form>';
         $h .= '<p style="margin:6px 0;color:#43586b">Tracking shows in My Account and is emailed to the customer; ' .
@@ -3030,33 +3743,33 @@ class JnsPrintLabelsManager
                     '</td><td>$' . number_format((float)$lab['cost'], 2) .
                     '</td><td>' . self::e($lab['status']) .
                     (!empty($lab['customer_notified_at']) ? '<br><small>Emailed ' . self::e(substr((string)$lab['customer_notified_at'], 0, 10)) . '</small>' : '') .
-                    '</td><td class="jns-pl-action-cell"><div class="jns-pl-actions">';
+                    '</td><td class="zenx-pl-action-cell"><div class="zenx-pl-actions">';
                 $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                    '<input type="hidden" name="jns_pl_action" value="preview">' .
+                    '<input type="hidden" name="zenx_pl_action" value="preview">' .
                     '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                     self::printLayoutPicker() .
                     ' <button type="submit" class="btn btn-info btn-xs">Preview label</button></form> ';
                 $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                     '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                    '<input type="hidden" name="jns_pl_action" value="reprint">' .
+                    '<input type="hidden" name="zenx_pl_action" value="reprint">' .
                     '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                     self::printLayoutPicker() .
                     ' <button type="submit" class="btn btn-default btn-xs">Reprint</button></form> ';
                 if ($lab['status'] !== 'voided') {
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                        '<input type="hidden" name="jns_pl_action" value="refresh_tracking">' .
+                        '<input type="hidden" name="zenx_pl_action" value="refresh_tracking">' .
                         '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                         '<button type="submit" class="btn btn-default btn-xs">Refresh tracking</button></form> ';
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                        '<input type="hidden" name="jns_pl_action" value="email_tracking">' .
+                        '<input type="hidden" name="zenx_pl_action" value="email_tracking">' .
                         '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                         '<button type="submit" class="btn btn-default btn-xs">Email tracking</button></form> ';
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline" onsubmit="return confirm(\'Void this label?\')">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
-                        '<input type="hidden" name="jns_pl_action" value="void">' .
+                        '<input type="hidden" name="zenx_pl_action" value="void">' .
                         '<input type="hidden" name="label_row_id" value="' . (int)$lab['id'] . '">' .
                         '<button type="submit" class="btn btn-danger btn-xs">Void</button></form>';
                 }
@@ -3065,8 +3778,25 @@ class JnsPrintLabelsManager
             $h .= '</tbody></table>';
         }
         // Keep every Print layout picker in the panel in sync.
-        $h .= '<script>(function(){var s=document.querySelectorAll("#zenx-print-labels .jns-pl-print-layout");s.forEach(function(el){el.addEventListener("change",function(){s.forEach(function(o){o.value=el.value;});});});})();</script>';
+        $h .= '<script>(function(){var s=document.querySelectorAll("#zenx-print-labels .zenx-pl-print-layout");s.forEach(function(el){el.addEventListener("change",function(){s.forEach(function(o){o.value=el.value;});});});})();</script>';
         $h .= '</div>';
         return $h;
     }
+}
+
+// v1.0.2 rename: carry any in-flight admin session state stored
+// under the pre-rename zenx_pl_* predecessor keys (jns_pl_*) into
+// the new keys, so a quote/balance/flash created before the
+// upgrade is not lost. Legacy key names here are migration-only.
+if (isset($_SESSION) && is_array($_SESSION)) {
+    foreach (array_keys($_SESSION) as $zenxPlLegacyKey) {
+        if (is_string($zenxPlLegacyKey) && strncmp($zenxPlLegacyKey, 'jns_pl_', 7) === 0) {
+            $zenxPlNewKey = 'zenx_pl_' . substr($zenxPlLegacyKey, 7);
+            if (!isset($_SESSION[$zenxPlNewKey])) {
+                $_SESSION[$zenxPlNewKey] = $_SESSION[$zenxPlLegacyKey];
+            }
+            unset($_SESSION[$zenxPlLegacyKey]);
+        }
+    }
+    unset($zenxPlLegacyKey, $zenxPlNewKey);
 }

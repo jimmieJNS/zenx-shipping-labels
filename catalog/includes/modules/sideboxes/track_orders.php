@@ -19,14 +19,14 @@ if (zen_is_logged_in() && !zen_in_guest_checkout()) {
     );
     if (!$orders_history->EOF) {
         $track_orders = [];
-        $managerFile = dirname(__DIR__, 4) . '/admin/includes/classes/JnsPrintLabelsManager.php';
+        $managerFile = dirname(__DIR__, 4) . '/admin/includes/classes/ZenxPrintLabelsManager.php';
         $hasManager = file_exists($managerFile);
         if ($hasManager) require_once $managerFile;
         while (!$orders_history->EOF) {
             $row = $orders_history->fields;
-            $row['tracking'] = ($hasManager && JnsPrintLabelsManager::schemaExists() &&
-                JnsPrintLabelsManager::setting('tracking_enabled', '1') === '1')
-                ? JnsPrintLabelsManager::trackingForOrder((int)$row['orders_id']) : [];
+            $row['tracking'] = ($hasManager && ZenxPrintLabelsManager::schemaExists() &&
+                ZenxPrintLabelsManager::setting('tracking_enabled', '1') === '1')
+                ? ZenxPrintLabelsManager::trackingForOrder((int)$row['orders_id']) : [];
             $track_orders[] = $row;
             $orders_history->MoveNext();
         }

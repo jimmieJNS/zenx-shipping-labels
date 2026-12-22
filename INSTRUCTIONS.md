@@ -1,10 +1,13 @@
 # zenX Shipping Labels — Instructions
 
+Support: https://www.zen-cart.com/threads/207562
+Download: Zen Cart Plugins Library (zenX Shipping Labels, latest release)
+
 ## Install
-1. Copy `JnsPrintLabels` into `zc_plugins/` (files at
-   `zc_plugins/JnsPrintLabels/v1.0.1/…`).
+1. Copy `ZenxPrintLabels` into `zc_plugins/` (files at
+   `zc_plugins/ZenxPrintLabels/v1.0.12/…`).
 2. Admin > Modules > Plugin Manager > install **zenX Shipping Labels**.
-3. Tools > Shipping Labels: enter your ShipStation v2 API key (or it
+3. Tools > zenX Shipping Labels: enter your ShipStation v2 API key (or it
    uses the zenX Shipping key if that plugin is installed), enter the
    ship-from address, and check allowed admin profiles. The Superuser
    profile can never be locked out.
@@ -46,7 +49,7 @@ PO Box addresses show a warning and UPS rates are hidden (UPS does not
 deliver to PO Boxes); pick FedEx or USPS.
 
 ## Demo mode
-Tools > Shipping Labels > Demo mode gives mock rates and a demo PDF
+Tools > zenX Shipping Labels > Demo mode gives mock rates and a demo PDF
 with no ShipStation call and no charge. Turn it off for real labels.
 
 ## Freight (LTL) booking
@@ -54,7 +57,10 @@ with no ShipStation call and no charge. Turn it off for real labels.
 The same order panel books pallet freight through the freight provider
 connected in ShipStation (Worldwide Express/Unishippers):
 
-1. Freight Step 1: pallets, total weight, pallet L/W/H, pieces/cartons,
+1. Freight Step 1: **Ship from (BOL pickup)** — defaults to the
+   vendor origin for the order's products from zenX Shipping vendor
+   origins (store when none applies); rates and the BOL use the
+   chosen pickup address. Then pallets, total weight, pallet L/W/H, pieces/cartons,
    freight class, NMFC (optional), description, delivery type
    (Residential, Commercial no dock/dock, Construction, Terminal
    pickup) and accessorials (liftgate, inside, appointment, notify,
@@ -71,7 +77,7 @@ connected in ShipStation (Worldwide Express/Unishippers):
    the carrier (usually impossible after pickup).
 
 Freight cannot deliver to a PO Box (use Terminal pickup or a street
-address). Settings (Tools > Shipping Labels): enable/disable freight,
+address). Settings (Tools > zenX Shipping Labels): enable/disable freight,
 Freight Provider Account ID (blank = auto-discover), default class,
 pickup ready/close times. Demo mode mocks freight quotes/bookings/BOL
 with no API call and no real booking. A quote is not a locked rate;
@@ -86,11 +92,11 @@ link and live status, and emails the customer the tracking link.
 Status is kept current from ShipStation
 (`GET /v2/labels/{label_id}/track`) by:
 
-- **Poll** — cron URL in Tools > Shipping Labels (run every 1–3 hours),
+- **Poll** — cron URL in Tools > zenX Shipping Labels (run every 1–3 hours),
   Refresh buttons in the order panel / Tools page, and auto-refresh of
   stale tracking when an admin opens the order.
 - **Webhook** — register the `track_event_v2` (+ freight) webhook from
-  Tools > Shipping Labels. Deliveries need the secret endpoint token
+  Tools > zenX Shipping Labels. Deliveries need the secret endpoint token
   and RSA-SHA256 signature verification; status is always re-fetched
   from the API, never trusted from the payload. If Cloudflare/a
   firewall blocks ShipStation's POSTs, the poll is the backup.
@@ -117,13 +123,17 @@ links shown to customers. Demo mode makes no external call.
 
 ## Upgrade
 
-Copy the new `JnsPrintLabels` folder over `zc_plugins/JnsPrintLabels/`,
+Copy the new `ZenxPrintLabels` folder over `zc_plugins/ZenxPrintLabels/`,
 then Plugin Manager > Upgrade when prompted. The schema step is
 idempotent: the five `<prefix>zenx_labels*` /
 `<prefix>zenx_freight_shipments` tables and any missing tracking
 columns are created only if missing, so labels, freight bookings,
 audit/funds history, settings and your saved ShipStation API key are
 preserved.
+
+## Upgrading from v1.0.1 or earlier (plugin renamed in v1.0.2)
+
+v1.0.2 ships under the new plugin folder `ZenxPrintLabels` (earlier releases used a different folder name). Upload `zc_plugins/ZenxPrintLabels/v1.0.12/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Shipping Labels page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. The tracking endpoint is now `index.php?main_page=zenx_shipping_tracking`; webhooks/pollers registered under the old page name keep working through a legacy alias page shipped in this package, and re-registering webhooks from the admin page moves them to the new URL. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
 
 ## Uninstall
 Admin > Modules > Plugin Manager > uninstall **zenX Shipping Labels**.
@@ -144,11 +154,26 @@ DROP TABLE IF EXISTS PREFIX_zenx_labels_settings;
 DROP TABLE IF EXISTS PREFIX_zenx_freight_shipments;
 ```
 
-Then delete the `zc_plugins/JnsPrintLabels` folder. Note: install also
+Then delete the `zc_plugins/ZenxPrintLabels` folder. Note: install also
 adds `track_id1`-`track_id5` columns to `orders_status_history` if
 missing (the same slots Ty Package Tracker uses); the purge above
 deliberately leaves those columns and any tracking values in them, so
 order history is never destroyed - drop them manually only if you are
 sure nothing else uses them.
 
-**Print layout picker:** in the order panel (Buy & Print, Preview, Reprint) and in Tools > Shipping Labels settings, pick **4x6 label printer** (original label) or a **Letter** layout (centered / top center / top left) to print the 4x6 label at actual size on letter paper with a dashed cut guide. Print **Actual size / 100%**, **Fit to page OFF**. The choice is remembered.
+**Print layout picker:** in the order panel (Buy & Print, Preview, Reprint) and in Tools > zenX Shipping Labels settings, pick **4x6 label printer** (original label) or a **Letter** layout (centered / top center / top left) to print the 4x6 label at actual size on letter paper with a dashed cut guide. Print **Actual size / 100%**, **Fit to page OFF**. The choice is remembered.
+
+**Payment hold:** zenX Check Payment orders in **Awaiting Check Payment** status cannot quote, buy or book parcel/freight labels. The panel shows a DO NOT SHIP banner and hides the creator until staff move the order out of hold after the signed form is received and payment clears.
+
+**Admin layout (v1.0.11):** Tools > zenX Shipping Labels is tabbed — General & API, Ship-From, Label & Print, Balance, Freight, Tracking and Recent Activity, one section at a time, with search, expand-all/collapse, a sticky Save Settings bar and an unsaved-changes warning. The Shipping queue keeps its Ready to Ship / On Hold / Pickup / Shipped / All Orders tabs and search, with expandable order details. Layout only; settings, labels, freight and queue behavior are unchanged.
+
+
+**Multiple ship-from locations (v1.0.12):** Step 1 of the label panel has a
+**Ship from** picker — the store (default), your saved locations
+(Tools > zenX Shipping Labels > Ship-From: add/edit/delete, plus the
+default ship-from), and vendor locations from your vendor origins.
+Rates and the bought label use the chosen address; changing ship-from
+after quoting means getting rates again. An incomplete ship-from
+(missing street/city/state/postcode, bad US state/ZIP) is refused with
+the problem named instead of quoting from a wrong address. The freight
+BOL pickup picker offers the same locations.

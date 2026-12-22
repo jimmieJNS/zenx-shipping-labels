@@ -13,7 +13,7 @@ if (!defined('IS_ADMIN_FLAG')) {
     die('Illegal Access');
 }
 
-class zcObserverJnsShippingTracking
+class zcObserverZenxShippingTracking
 {
     use ObserverManager;
 
@@ -32,30 +32,30 @@ class zcObserverJnsShippingTracking
 
     private function manager()
     {
-        $file = dirname(__DIR__, 4) . '/admin/includes/classes/JnsPrintLabelsManager.php';
+        $file = dirname(__DIR__, 4) . '/admin/includes/classes/ZenxPrintLabelsManager.php';
         if (!file_exists($file)) return false;
         require_once $file;
-        return class_exists('JnsPrintLabelsManager');
+        return class_exists('ZenxPrintLabelsManager');
     }
 
     private function active()
     {
         if (!$this->manager()) return false;
-        if (!JnsPrintLabelsManager::schemaExists()) return false;
-        if (JnsPrintLabelsManager::setting('tracking_enabled', '1') !== '1') return false;
+        if (!ZenxPrintLabelsManager::schemaExists()) return false;
+        if (ZenxPrintLabelsManager::setting('tracking_enabled', '1') !== '1') return false;
         // Ty owns the column while it is enabled.
-        return !JnsPrintLabelsManager::tyTrackerActive();
+        return !ZenxPrintLabelsManager::tyTrackerActive();
     }
 
     public function notify_account_history_info_osh_headings(&$class, string $e, $order, array &$extra_headings): void
     {
         if (!$this->active()) return;
         $oID = (int)($_GET['order_id'] ?? 0);
-        $this->trackingRows = $oID > 0 ? JnsPrintLabelsManager::trackingForOrder($oID) : [];
+        $this->trackingRows = $oID > 0 ? ZenxPrintLabelsManager::trackingForOrder($oID) : [];
         $this->shown = [];
         $this->rowIndex = 0;
         $this->rowCount = isset($order->statuses) && is_array($order->statuses) ? count($order->statuses) : 0;
-        $extra_headings[] = defined('JNS_TRACKING_HEADING') ? JNS_TRACKING_HEADING : 'Tracking';
+        $extra_headings[] = defined('ZENX_TRACKING_HEADING') ? ZENX_TRACKING_HEADING : 'Tracking';
     }
 
     public function notify_account_history_info_osh_data(&$class, string $e, array $statuses, array &$extra_data)
@@ -63,7 +63,7 @@ class zcObserverJnsShippingTracking
         if (!$this->active()) return;
         if ($this->trackingRows === null) {
             $oID = (int)($_GET['order_id'] ?? 0);
-            $this->trackingRows = $oID > 0 ? JnsPrintLabelsManager::trackingForOrder($oID) : [];
+            $this->trackingRows = $oID > 0 ? ZenxPrintLabelsManager::trackingForOrder($oID) : [];
         }
         $byNumber = [];
         foreach ($this->trackingRows as $row) $byNumber[$row['tracking']] = $row;
