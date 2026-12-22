@@ -260,6 +260,27 @@ class ZenxPrintLabelsManager
      */
     public static function paymentHoldReason(array $order)
     {
+        // Fraud Guard / gateway hold: Held for Review orders (and open
+        // HIGH fraud flags) must not get labels/freight until released
+        // to Processing. Jimmie confirmed Dec 22, 2026.
+        $fgName = self::orderStatusName((int)($order['orders_status'] ?? 0));
+        if (strcasecmp($fgName, 'Held for Review') === 0) {
+            return 'DO NOT SHIP - order is Held for Review (Fraud Guard / gateway hold). '
+                . 'Review it in Tools > zenX Fraud Guard and release it to Processing before creating labels.';
+        }
+        $fgOid = (int)($order['orders_id'] ?? 0);
+        if ($fgOid > 0) {
+            global $db;
+            try {
+                $fg = $db->Execute("SELECT level FROM " . DB_PREFIX . "zenx_fraud_flags"
+                    . " WHERE orders_id = " . $fgOid . " AND status IN ('open','confirmed') LIMIT 1");
+                if (!$fg->EOF && (string)$fg->fields['level'] === 'high') {
+                    return 'DO NOT SHIP - open HIGH Fraud Guard flag on this order. '
+                        . 'Clear it in Tools > zenX Fraud Guard before creating labels.';
+                }
+            } catch (Throwable $e) {
+            }
+        }
         if ((string)($order['payment_module_code'] ?? '') !== 'zenx_check') return '';
         $statusId = (int)($order['orders_status'] ?? 0);
         $holdId = defined('MODULE_PAYMENT_ZENX_CHECK_ORDER_STATUS_ID')
