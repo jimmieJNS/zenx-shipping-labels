@@ -225,6 +225,23 @@ class ZenxPrintLabelsManager
     }
     public static function demoMode() { return self::setting('demo_mode', '0') === '1'; }
 
+    /** Editable customer-email wording; blank setting = general default.
+     *  Placeholders: {order_id} {store_name} {carrier} {service}. */
+    public static function wording(string $key, string $default, array $vars = []): string
+    {
+        $v = trim((string)self::setting($key, ''));
+        if ($v === '') $v = $default;
+        return $vars ? strtr($v, $vars) : $v;
+    }
+
+    /** Comma-separated setting as a trimmed list; blank = default list. */
+    public static function settingList(string $key, string $default): array
+    {
+        $raw = trim((string)self::setting($key, ''));
+        if ($raw === '') $raw = $default;
+        return array_values(array_filter(array_map('trim', explode(',', $raw)), static fn($v) => $v !== ''));
+    }
+
     /** Customer carrier account snapshotted on this order by zenX Ship
      *  With Customer Account, or null. Read-only integration: this
      *  module never edits that module's tables, and works without it. */
@@ -369,7 +386,9 @@ class ZenxPrintLabelsManager
     public static function isShippedOrder(array $order)
     {
         $name = self::orderStatusName((int)($order['orders_status'] ?? 0));
-        if ($name !== '' && preg_match('/\b(shipped|completed|delivered)\b/i', $name)) return true;
+        foreach (self::settingList('shipped_status_names', 'shipped, completed, delivered') as $word) {
+            if ($name !== '' && preg_match('/\b' . preg_quote($word, '/') . '\b/i', $name)) return true;
+        }
         $shipId = (int)self::setting('shipped_status_id', '');
         return $shipId > 0 && (int)($order['orders_status'] ?? 0) === $shipId && $name === '';
     }
@@ -385,7 +404,7 @@ class ZenxPrintLabelsManager
         // HIGH fraud flags) must not get labels/freight until released
         // to Processing. Jimmie confirmed Dec 22, 2026.
         $fgName = self::orderStatusName((int)($order['orders_status'] ?? 0));
-        if (strcasecmp($fgName, 'Held for Review') === 0) {
+        if (in_array(strtolower($fgName), array_map('strtolower', self::settingList('held_status_names', 'Held for Review')), true)) {
             return 'DO NOT SHIP - order is Held for Review (Fraud Guard / gateway hold). '
                 . 'Review it in Tools > zenX Fraud Guard and release it to Processing before creating labels.';
         }
@@ -408,7 +427,7 @@ class ZenxPrintLabelsManager
             ? (int)MODULE_PAYMENT_ZENX_CHECK_ORDER_STATUS_ID : 0;
         $name = self::orderStatusName($statusId);
         if (($holdId > 0 && $statusId === $holdId)
-            || strcasecmp($name, 'Awaiting Check Payment') === 0) {
+            || in_array(strtolower($name), array_map('strtolower', self::settingList('check_hold_status_names', 'Awaiting Check Payment')), true)) {
             return 'DO NOT SHIP - Awaiting signed check authorization form and cleared payment. '
                 . 'Move the order out of Awaiting Check Payment only after the form is received and payment clears.';
         }
@@ -1304,7 +1323,10 @@ class ZenxPrintLabelsManager
         $hay = (string)($data['ship_method'] ?? '') . ' '
             . (string)($data['order']['shipping_module_code'] ?? '') . ' '
             . (string)($data['order']['shipping_method'] ?? '');
-        return (bool)preg_match('/pick\s*-?\s*up|will\s*call/i', $hay);
+        foreach (self::settingList('pickup_method_words', 'pickup, pick-up, pick up, will call, will-call, willcall') as $word) {
+            if ($word !== '' && stripos($hay, $word) !== false) return true;
+        }
+        return false;
     }
 
     /**
@@ -1324,9 +1346,14 @@ class ZenxPrintLabelsManager
             if (stripos(trim((string)$model), $prefix) === 0) return true;
         }
         $method = trim(strip_tags((string)($data['ship_method'] ?? '')));
-        if (stripos($method, 'Installation') === 0) return true;
+        foreach (self::settingList('inhouse_method_prefixes', 'Installation') as $pfx) {
+            if ($pfx !== '' && stripos($method, $pfx) === 0) return true;
+        }
         $status = self::orderStatusName((int)($data['order']['orders_status'] ?? 0));
-        return stripos($status, 'In-House') === 0 || stripos($status, 'In House') === 0;
+        foreach (self::settingList('inhouse_status_prefixes', 'In-House, In House') as $pfx) {
+            if ($pfx !== '' && stripos($status, $pfx) === 0) return true;
+        }
+        return false;
     }
 
     /**
@@ -2766,17 +2793,20 @@ class ZenxPrintLabelsManager
         $carrier = self::carrierName((string)($label['carrier_code'] ?? self::carrierKey($label['service'] ?? '')));
         $url = self::trackingUrl((string)($label['carrier_code'] ?? ''), $tracking, (string)($label['tracking_url'] ?? ''));
         $account = self::storeUrl() . 'index.php?main_page=account_history_info&order_id=' . (int)$oID;
+        $vars = ['{order_id}' => (int)$oID, '{store_name}' => $store,
+                 '{carrier}' => $carrier, '{service}' => (string)($label['service'] ?? '')];
         if ($kind === 'delivered') {
-            $subject = 'Delivered: your ' . $store . ' order #' . (int)$oID;
-            $lead = 'Your order has been delivered.';
+            $subject = self::wording('tracking_subject_delivered', 'Delivered: your {store_name} order #{order_id}', $vars);
+            $lead = self::wording('tracking_lead_delivered', 'Your order has been delivered.', $vars);
         } elseif ($kind === 'exception') {
-            $subject = 'Delivery update for your ' . $store . ' order #' . (int)$oID;
-            $lead = 'The carrier reported a delivery exception for your order. ' .
-                'Please check tracking for the next step, or contact us and we will help.';
+            $subject = self::wording('tracking_subject_exception', 'Delivery update for your {store_name} order #{order_id}', $vars);
+            $lead = self::wording('tracking_lead_exception', 'The carrier reported a delivery exception for your order. Please check tracking for the next step, or contact us and we will help.', $vars);
         } else {
-            $subject = 'Shipped: your ' . $store . ' order #' . (int)$oID . ' is on its way';
-            $lead = 'Your order has shipped via ' . $carrier .
-                (!empty($label['service']) ? ' (' . $label['service'] . ')' : '') . '.';
+            $subject = self::wording('tracking_subject_shipped', 'Shipped: your {store_name} order #{order_id} is on its way', $vars);
+            $lead = trim((string)self::setting('tracking_lead_shipped', '')) !== ''
+                ? self::wording('tracking_lead_shipped', '', $vars)
+                : 'Your order has shipped via ' . $carrier .
+                    (!empty($label['service']) ? ' (' . $label['service'] . ')' : '') . '.';
         }
         $text = 'Hello ' . (string)($order['customers_name'] ?? '') . ",\n\n" . $lead . "\n\n";
         if ($tracking !== '') {

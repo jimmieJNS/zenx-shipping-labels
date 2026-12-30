@@ -217,3 +217,7 @@ store provider billing only when the customer agreed to that change.
 ## v1.0.16 (2026-12-30)
 
 Branded shipped/delivered/exception tracking email: store name/address/phone header with navy title banner, order product table, track/order buttons; plain-text part unchanged. Tracking email now also respects the store SEND_EMAILS switch explicitly. No settings or data changes.
+
+## v1.0.17 (2026-12-30)
+
+Hardcoded-settings audit: shipped/delivered/exception tracking email subjects and opening lines, shipped/hold/check-hold status name lists, in-house method/status prefixes, and pickup method words are now settings (defaults shown beside each field, blank = default). Existing values/behavior unchanged.

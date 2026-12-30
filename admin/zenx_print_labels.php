@@ -26,7 +26,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $fields = ['allowed_profiles','ship_from_name','ship_from_phone','ship_from_street','ship_from_city',
         'ship_from_state','ship_from_postcode','ship_from_country','label_format','label_layout','print_layout','shipped_status_id',
         'low_balance_threshold','shipstation_funds_url','freight_provider_account_id','freight_default_class','freight_ready_time','freight_close_time',
-        'delivered_status_id','tracking_poll_minutes','store_url','inhouse_model_prefix'];
+        'delivered_status_id','tracking_poll_minutes','store_url','inhouse_model_prefix',
+        'tracking_subject_shipped','tracking_subject_delivered','tracking_subject_exception',
+        'tracking_lead_shipped','tracking_lead_delivered','tracking_lead_exception',
+        'shipped_status_names','held_status_names','check_hold_status_names',
+        'inhouse_method_prefixes','inhouse_status_prefixes','pickup_method_words'];
     foreach ($fields as $f) ZenxPrintLabelsManager::setSetting($f, trim((string)($_POST[$f] ?? '')));
     if (!isset(ZenxPrintLabelsManager::printLayouts()[(string)($_POST['print_layout'] ?? '')])) {
         ZenxPrintLabelsManager::setSetting('print_layout', '4x6');
@@ -299,6 +303,24 @@ tracking is verified; do not uninstall it (that deletes its carrier settings).</
 <label><input type="checkbox" name="tracking_email_shipped" value="1"<?php echo ZenxPrintLabelsManager::setting('tracking_email_shipped','1')==='1' ? ' checked' : ''; ?>> Email customer when shipped</label><br>
 <label><input type="checkbox" name="tracking_email_delivered" value="1"<?php echo ZenxPrintLabelsManager::setting('tracking_email_delivered','1')==='1' ? ' checked' : ''; ?>> Email customer when delivered</label><br>
 <label><input type="checkbox" name="tracking_email_exception" value="1"<?php echo ZenxPrintLabelsManager::setting('tracking_email_exception','0')==='1' ? ' checked' : ''; ?>> Email customer on delivery exception</label>
+
+<?php $zxplWording = [
+ 'tracking_subject_shipped' => ['Shipped email subject', 'Shipped: your {store_name} order #{order_id} is on its way'],
+ 'tracking_subject_delivered' => ['Delivered email subject', 'Delivered: your {store_name} order #{order_id}'],
+ 'tracking_subject_exception' => ['Exception email subject', 'Delivery update for your {store_name} order #{order_id}'],
+ 'tracking_lead_shipped' => ['Shipped email opening line', 'Your order has shipped via {carrier} ({service}).'],
+ 'tracking_lead_delivered' => ['Delivered email opening line', 'Your order has been delivered.'],
+ 'tracking_lead_exception' => ['Exception email opening line', 'The carrier reported a delivery exception for your order. Please check tracking for the next step, or contact us and we will help.'],
+ 'shipped_status_names' => ['Status names treated as shipped (comma list)', 'shipped, completed, delivered'],
+ 'held_status_names' => ['Hold status names - no labels (comma list)', 'Held for Review'],
+ 'check_hold_status_names' => ['Check-payment hold status names (comma list)', 'Awaiting Check Payment'],
+ 'inhouse_method_prefixes' => ['In-house shipping-method prefixes (comma list)', 'Installation'],
+ 'inhouse_status_prefixes' => ['In-house status prefixes (comma list)', 'In-House, In House'],
+ 'pickup_method_words' => ['Pickup method words (comma list)', 'pickup, pick-up, pick up, will call, will-call, willcall'],
+]; foreach ($zxplWording as $zxplKey => [$zxplLabel, $zxplDefault]) { ?>
+<div class="zxpl-row"><div class="zxpl-label"><?php echo htmlspecialchars($zxplLabel, ENT_QUOTES, 'UTF-8'); ?><br><small>Default: <?php echo htmlspecialchars($zxplDefault, ENT_QUOTES, 'UTF-8'); ?> Blank uses the default. Placeholders: {order_id} {store_name} {carrier} {service}.</small></div>
+<div class="zxpl-field"><input type="text" name="<?php echo $zxplKey; ?>" size="60" value="<?php echo $val($zxplKey, ''); ?>" placeholder="<?php echo htmlspecialchars($zxplDefault, ENT_QUOTES, 'UTF-8'); ?>"></div></div>
+<?php } ?>
 </div></div>
 <div class="zxpl-row"><div class="zxpl-label">Auto-refresh</div><div class="zxpl-field"><label><input type="checkbox" name="tracking_auto_refresh" value="1"<?php echo ZenxPrintLabelsManager::setting('tracking_auto_refresh','1')==='1' ? ' checked' : ''; ?>> Auto-refresh stale tracking when admin opens an order</label></div></div>
 <div class="zxpl-row"><div class="zxpl-label">Delivered status ID<span class="zxpl-help">Blank = auto-detect.</span></div>
