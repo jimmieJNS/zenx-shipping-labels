@@ -5,7 +5,7 @@ Download: Zen Cart Plugins Library (zenX Shipping Labels, latest release)
 
 ## Install
 1. Copy `ZenxPrintLabels` into `zc_plugins/` (files at
-   `zc_plugins/ZenxPrintLabels/v1.0.12/…`).
+   `zc_plugins/ZenxPrintLabels/v1.0.14/…`).
 2. Admin > Modules > Plugin Manager > install **zenX Shipping Labels**.
 3. Tools > zenX Shipping Labels: enter your ShipStation v2 API key (or it
    uses the zenX Shipping key if that plugin is installed), enter the
@@ -16,7 +16,7 @@ Download: Zen Cart Plugins Library (zenX Shipping Labels, latest release)
    for the Track Orders sidebox (added off by default; an existing Ty
    Package Tracker layout setting is reused).
 
-Works standalone on a stock Zen Cart 2.2.0–2.2.2 store. Optional
+Works standalone on a stock Zen Cart 2.0.0 through 2.2.3 store. Optional
 product dimension columns and saved order-package data are used only
 when present; package fields are always editable.
 
@@ -133,7 +133,7 @@ preserved.
 
 ## Upgrading from v1.0.1 or earlier (plugin renamed in v1.0.2)
 
-v1.0.2 ships under the new plugin folder `ZenxPrintLabels` (earlier releases used a different folder name). Upload `zc_plugins/ZenxPrintLabels/v1.0.12/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Shipping Labels page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. The tracking endpoint is now `index.php?main_page=zenx_shipping_tracking`; webhooks/pollers registered under the old page name keep working through a legacy alias page shipped in this package, and re-registering webhooks from the admin page moves them to the new URL. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
+v1.0.2 ships under the new plugin folder `ZenxPrintLabels` (earlier releases used a different folder name). Upload `zc_plugins/ZenxPrintLabels/v1.0.14/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Shipping Labels page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. The tracking endpoint is now `index.php?main_page=zenx_shipping_tracking`; webhooks/pollers registered under the old page name keep working through a legacy alias page shipped in this package, and re-registering webhooks from the admin page moves them to the new URL. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
 
 ## Uninstall
 Admin > Modules > Plugin Manager > uninstall **zenX Shipping Labels**.
@@ -177,3 +177,26 @@ after quoting means getting rates again. An incomplete ship-from
 (missing street/city/state/postcode, bad US state/ZIP) is refused with
 the problem named instead of quoting from a wrong address. The freight
 BOL pickup picker offers the same locations.
+
+## Compatibility and changelog
+
+- **v1.0.14 (2026-12-23):** Customer-account label/booking integration with zenX Ship With Customer Account. Parcel orders default to billing the customer's carrier account through ShipStation third-party or recipient/collect billing, show only that carrier's services, skip the store-balance guard, and record masked billing details. A manual record form covers labels bought directly with the carrier. Customer freight accounts get a booking worksheet and BOL/PRO record form; ShipStation/WWEX provider booking is blocked by default because that endpoint bills the store provider account and has no customer-account billing field. Store-billing overrides remain available deliberately.
+- **v1.0.13 (2026-12-23):** Zen Cart **2.0.0 through 2.2.3**, PHP 8.0 or later (Zen Cart 2.2.x itself requires PHP 8.2+). Installer verified against the Zen Cart 2.0.0/2.0.1 plugin API. No settings, data or feature changes. Note: tracking columns on the account order-history page use a notifier added in Zen Cart 2.1.0, so that one display does not appear on 2.0.x; labels, queue and tracking page work.
+
+
+## Customer carrier accounts (v1.0.14)
+
+If zenX Ship With Customer Account saved a parcel account on the order, the
+Shipping panel defaults **Bill label to** that account. Choose third-party
+billing normally, or recipient/collect when the carrier account belongs to
+the recipient (for example FedEx Ground Collect). Get Rates shows only that
+carrier's services; Buy & Print sends ShipStation `bill_to_party`,
+`bill_to_account`, `bill_to_postal_code`, and `bill_to_country_code`. The
+account must accept third-party/collect billing. If the label was bought on
+the carrier website instead, use **Record the label** to save tracking.
+
+For a customer freight account, ShipStation/WWEX provider booking bills the
+store provider account, so the panel blocks it by default. Print the booking
+worksheet, book third-party/collect with the carrier (or ask the provider to
+bill the customer account), then record BOL/PRO/pickup confirmation. Choose
+store provider billing only when the customer agreed to that change.

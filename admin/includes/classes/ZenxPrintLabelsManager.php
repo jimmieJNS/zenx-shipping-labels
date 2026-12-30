@@ -125,6 +125,12 @@ class ZenxPrintLabelsManager
             'tracking_checked_at' => "DATETIME NULL",
             'customer_notified_at' => "DATETIME NULL",
             'delivered_notified_at' => "DATETIME NULL",
+            // v1.0.14 customer-account billing (masked account only).
+            'billing_party' => "VARCHAR(32) NOT NULL DEFAULT ''",
+            'bill_to_carrier' => "VARCHAR(64) NOT NULL DEFAULT ''",
+            'bill_to_account_masked' => "VARCHAR(80) NOT NULL DEFAULT ''",
+            'bill_to_postal_code' => "VARCHAR(16) NOT NULL DEFAULT ''",
+            'bill_to_country_code' => "VARCHAR(2) NOT NULL DEFAULT ''",
         ] as $col => $def) {
             self::addColumnIfMissing(self::table('zenx_labels'), $col, $def);
         }
@@ -136,6 +142,11 @@ class ZenxPrintLabelsManager
             'tracking_checked_at' => "DATETIME NULL",
             'customer_notified_at' => "DATETIME NULL",
             'delivered_notified_at' => "DATETIME NULL",
+            'billing_party' => "VARCHAR(32) NOT NULL DEFAULT ''",
+            'bill_to_carrier' => "VARCHAR(64) NOT NULL DEFAULT ''",
+            'bill_to_account_masked' => "VARCHAR(80) NOT NULL DEFAULT ''",
+            'bill_to_postal_code' => "VARCHAR(16) NOT NULL DEFAULT ''",
+            'bill_to_country_code' => "VARCHAR(2) NOT NULL DEFAULT ''",
         ] as $col => $def) {
             self::addColumnIfMissing(self::table('zenx_freight_shipments'), $col, $def);
         }
@@ -212,6 +223,115 @@ class ZenxPrintLabelsManager
             zen_db_input($key) . "','" . zen_db_input($value) . "') ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)");
     }
     public static function demoMode() { return self::setting('demo_mode', '0') === '1'; }
+
+    /** Customer carrier account snapshotted on this order by zenX Ship
+     *  With Customer Account, or null. Read-only integration: this
+     *  module never edits that module's tables, and works without it. */
+    public static function customerAccountForOrder($oID)
+    {
+        global $db;
+        if (self::setting('customer_account_billing', '1') !== '1') return null;
+        $table = self::table('zenx_ship_account_orders');
+        $exists = $db->Execute("SHOW TABLES LIKE '" . zen_db_input($table) . "'");
+        if ($exists->EOF) return null;
+        $r = $db->Execute("SELECT * FROM " . $table . " WHERE orders_id=" . (int)$oID . " LIMIT 1");
+        if ($r->EOF) return null;
+        $a = $r->fields;
+        $a['ship_type'] = strtolower(trim((string)($a['ship_type'] ?? 'parcel'))) === 'freight'
+            ? 'freight' : 'parcel';
+        $a['carrier'] = trim((string)($a['carrier'] ?? ''));
+        $a['account_number'] = strtoupper(preg_replace('/[^A-Za-z0-9]/', '',
+            (string)($a['account_number'] ?? '')));
+        if ($a['carrier'] === '' || $a['account_number'] === '') return null;
+        return $a;
+    }
+    public static function customerAccountMask($number)
+    {
+        $n = preg_replace('/[^A-Za-z0-9]/', '', (string)$number);
+        if (strlen($n) <= 4) return '****';
+        return str_repeat('*', max(2, strlen($n) - 4)) . substr($n, -4);
+    }
+    private static function customerAccountCarrierKey($carrier)
+    {
+        $c = strtolower(preg_replace('/[^a-z0-9]/', '', (string)$carrier));
+        if (strpos($c, 'ups') === 0) return 'ups';
+        if (strpos($c, 'fedex') === 0) return 'fedex';
+        if (strpos($c, 'dhl') === 0) return 'dhl';
+        return $c;
+    }
+    private static function customerAccountCountryCode($country)
+    {
+        $c = strtoupper(trim((string)$country));
+        if ($c === '' || in_array($c, ['US', 'USA', 'UNITED STATES', 'UNITED STATES OF AMERICA'], true)) return 'US';
+        if (in_array($c, ['CA', 'CAN', 'CANADA'], true)) return 'CA';
+        if (in_array($c, ['MX', 'MEX', 'MEXICO'], true)) return 'MX';
+        if (preg_match('/^[A-Z]{2}$/', $c)) return $c;
+        return 'US';
+    }
+    /** Billing choice for a parcel quote/buy. Default is the customer
+     *  account on the order; staff may deliberately override to the
+     *  store account (for example after contacting the customer about
+     *  an invalid account). Account data always comes from the order
+     *  snapshot, never from posted fields. */
+    private static function parcelBilling($oID, $postedMode = null, $postedParty = null)
+    {
+        $acct = self::customerAccountForOrder($oID);
+        if (!$acct || $acct['ship_type'] !== 'parcel') {
+            return ['mode' => 'store', 'party' => '', 'account' => null];
+        }
+        $mode = $postedMode === null
+            ? (string)($_POST['bill_mode'] ?? 'customer')
+            : (string)$postedMode;
+        if ($mode !== 'customer') {
+            return ['mode' => 'store', 'party' => '', 'account' => $acct];
+        }
+        $party = $postedParty === null
+            ? (string)($_POST['bill_party'] ?? 'third_party')
+            : (string)$postedParty;
+        if (!in_array($party, ['third_party', 'recipient'], true)) $party = 'third_party';
+        return ['mode' => 'customer', 'party' => $party, 'account' => $acct];
+    }
+    private static function billingFingerprint(array $billing)
+    {
+        if (($billing['mode'] ?? '') !== 'customer' || empty($billing['account'])) return 'store';
+        $a = $billing['account'];
+        return hash('sha256', implode('|', [
+            $billing['party'], strtolower((string)$a['carrier']),
+            (string)$a['account_number'], trim((string)($a['postcode'] ?? '')),
+            self::customerAccountCountryCode($a['country'] ?? ''),
+        ]));
+    }
+    private static function advancedBillingOptions(array $billing)
+    {
+        if (($billing['mode'] ?? '') !== 'customer' || empty($billing['account'])) return null;
+        $a = $billing['account'];
+        return [
+            'bill_to_party' => $billing['party'],
+            'bill_to_account' => (string)$a['account_number'],
+            'bill_to_postal_code' => trim((string)($a['postcode'] ?? '')),
+            'bill_to_country_code' => self::customerAccountCountryCode($a['country'] ?? ''),
+        ];
+    }
+    private static function billingLabel(array $billing)
+    {
+        if (($billing['mode'] ?? '') !== 'customer' || empty($billing['account'])) {
+            return 'store account';
+        }
+        $a = $billing['account'];
+        return $a['carrier'] . ' account ' . self::customerAccountMask($a['account_number'])
+            . ' (' . str_replace('_', ' ', $billing['party']) . ' billing)';
+    }
+    private static function rateCarrierKey(array $rate)
+    {
+        $text = strtolower((string)($rate['carrier_code'] ?? '') . ' '
+            . (string)($rate['service_code'] ?? '') . ' '
+            . (string)($rate['service_type'] ?? '') . ' '
+            . (string)($rate['carrier_id'] ?? ''));
+        foreach (['ups', 'fedex', 'dhl', 'usps'] as $key) {
+            if (strpos($text, $key) !== false) return $key;
+        }
+        return '';
+    }
 
     private static function actorId()
     {
@@ -1378,6 +1498,9 @@ class ZenxPrintLabelsManager
                 'state' => (string)($to['state_province'] ?? ''),
                 'postcode' => (string)($to['postal_code'] ?? ''),
                 'country' => (string)($to['country_code'] ?? '')],
+            'billing' => ['mode' => (string)($quote['billing_mode'] ?? 'store'),
+                'party' => (string)($quote['billing_party'] ?? ''),
+                'label' => (string)($quote['billing_label'] ?? 'store account')],
             'ship_from' => ['key' => (string)($quote['origin'] ?? 'store'),
                 'label' => (string)($quote['origin_label'] ?? 'Store')],
             'message' => (string)($res['message'] ?? '')];
@@ -1489,7 +1612,7 @@ class ZenxPrintLabelsManager
         if (!$data) return ['ok' => false, 'message' => 'Shipping Labels: order not found.'];
 
         if (self::isInhouseOrder($data)
-            && in_array($action, ['show_creator', 'quote', 'buy', 'freight_quote', 'freight_book'], true)) {
+            && in_array($action, ['show_creator', 'quote', 'buy', 'freight_quote', 'freight_book', 'manual_label', 'manual_freight', 'freight_worksheet'], true)) {
             return ['ok' => false, 'message' => 'Shipping Labels: this is an in-house/installation '
                 . 'job order, so no shipping label or freight booking is created for it.'];
         }
@@ -1509,7 +1632,7 @@ class ZenxPrintLabelsManager
             unset($_SESSION['zenx_pl_creator_override_' . (int)$oID]);
             return ['ok' => true, 'message' => 'Label creator hidden again for this shipped order.'];
         }
-        if (in_array($action, ['quote', 'buy', 'freight_quote', 'freight_book'], true)) {
+        if (in_array($action, ['quote', 'buy', 'freight_quote', 'freight_book', 'manual_label', 'manual_freight', 'freight_worksheet'], true)) {
             $holdReason = self::paymentHoldReason($data['order']);
             if ($holdReason !== '') {
                 return ['ok' => false, 'message' => 'Shipping Labels: ' . $holdReason];
@@ -1608,8 +1731,11 @@ class ZenxPrintLabelsManager
                 return ['ok' => false, 'message' => 'Shipping Labels: ship-from \'' . $originLabel .
                     '\' cannot be used (' . $problem . '). Fix it in Tools > zenX Shipping Labels > Ship-From, or pick another ship-from. No rates were quoted.'];
             }
+            $billing = self::parcelBilling($oID);
             $shipment = ['validate_address' => 'no_validation',
                 'ship_to' => self::shipTo($data['order']), 'ship_from' => $origin, 'packages' => $pkgs];
+            $advanced = self::advancedBillingOptions($billing);
+            if ($advanced !== null) $shipment['advanced_options'] = $advanced;
             $quoteErrors = [];
             if (self::demoMode()) {
                 $rates = [
@@ -1679,6 +1805,19 @@ class ZenxPrintLabelsManager
                     return ['ok' => false, 'message' => 'Shipping Labels: no rates returned.' . $why];
                 }
             }
+            if (($billing['mode'] ?? '') === 'customer') {
+                $wantCarrier = self::customerAccountCarrierKey($billing['account']['carrier']);
+                $rates = array_values(array_filter($rates, static function ($rate) use ($wantCarrier) {
+                    return self::rateCarrierKey($rate) === $wantCarrier;
+                }));
+                if (!$rates) {
+                    $msg = 'Shipping Labels: no ' . $billing['account']['carrier'] .
+                        ' rates are available to bill the customer account. Connect that carrier in ShipStation, ' .
+                        'or record a label bought directly on the customer account below. No label was purchased.';
+                    self::audit($oID, 0, 'quote_failed', 'no matching customer-account carrier rates');
+                    return ['ok' => false, 'message' => $msg];
+                }
+            }
             list($rates, $poRemoved) = self::filterPoBoxRates($rates, $shipment['ship_to']);
             if ($poRemoved > 0) {
                 $quoteErrors[] = 'UPS rates hidden: UPS does not deliver to PO Boxes. Use FedEx or USPS.';
@@ -1694,11 +1833,16 @@ class ZenxPrintLabelsManager
             }
             unset($rate);
             $_SESSION['zenx_pl_quote_' . $oID] = ['shipment' => $shipment, 'rates' => $rates,
+                'billing_mode' => $billing['mode'], 'billing_party' => $billing['party'],
+                'billing_fingerprint' => self::billingFingerprint($billing),
+                'billing_label' => self::billingLabel($billing),
                 'origin' => $originKey, 'origin_label' => $originLabel,
                 'errors' => array_values(array_unique($quoteErrors)), 'time' => time()];
             self::audit($oID, 0, 'quote', count($rates) . ' rates, ship-from ' . $originLabel .
-                (self::demoMode() ? ' (demo)' : ''));
-            return ['ok' => true, 'message' => 'Shipping Labels: ' . count($rates) . ' rate(s) quoted. Pick one, confirm cost, then Buy & Print.'];
+                ', bill ' . self::billingLabel($billing) . (self::demoMode() ? ' (demo)' : ''));
+            return ['ok' => true, 'message' => 'Shipping Labels: ' . count($rates) .
+                ' rate(s) quoted to bill ' . self::billingLabel($billing) .
+                '. Pick one, confirm cost, then Buy & Print.'];
         }
 
         if ($action === 'buy') {
@@ -1722,6 +1866,18 @@ class ZenxPrintLabelsManager
             $rate = null;
             foreach ($quote['rates'] as $r) if ((string)($r['rate_id'] ?? '') === $rateId) $rate = $r;
             if (!$rate) return ['ok' => false, 'message' => 'Shipping Labels: pick a quoted rate first.'];
+            $billing = self::parcelBilling($oID,
+                (string)($quote['billing_mode'] ?? 'store'),
+                (string)($quote['billing_party'] ?? 'third_party'));
+            if (!hash_equals((string)($quote['billing_fingerprint'] ?? 'store'),
+                    self::billingFingerprint($billing))) {
+                return ['ok' => false, 'message' => 'Shipping Labels: customer billing account changed after quoting. Get rates again. No label was purchased.'];
+            }
+            if (($billing['mode'] ?? '') === 'customer' &&
+                self::rateCarrierKey($rate) !== self::customerAccountCarrierKey($billing['account']['carrier'])) {
+                return ['ok' => false, 'message' => 'Shipping Labels: that service is not on the customer ' .
+                    $billing['account']['carrier'] . ' account. Get rates again. No label was purchased.'];
+            }
             $cost = (float)($rate['shipping_amount']['amount'] ?? 0);
             $svcName = self::rateDisplayName($rate);
             if (empty($_POST['confirm_cost']) || abs((float)($_POST['confirm_amount'] ?? -1) - $cost) > 0.005) {
@@ -1736,7 +1892,7 @@ class ZenxPrintLabelsManager
             // Low-balance guard: funded carriers need wallet balance >= cost.
             $balInfo = self::balanceInfo(true);
             $cb = self::carrierBalance($balInfo, (string)($rate['carrier_id'] ?? ''));
-            if ($cb && !empty($cb['requires_funded']) && $cb['balance'] !== null && (float)$cb['balance'] < $cost) {
+            if (($billing['mode'] ?? '') !== 'customer' && $cb && !empty($cb['requires_funded']) && $cb['balance'] !== null && (float)$cb['balance'] < $cost) {
                 self::audit($oID, 0, 'buy_blocked_low_balance', $svcName . ' $' .
                     number_format($cost, 2) . ' balance $' . number_format((float)$cb['balance'], 2));
                 return ['ok' => false, 'message' => 'ShipStation Balance $' . number_format((float)$cb['balance'], 2) .
@@ -1746,6 +1902,9 @@ class ZenxPrintLabelsManager
             $shipment['carrier_id'] = $rate['carrier_id'];
             $shipment['service_code'] = $rate['service_code'];
             $shipment['validate_address'] = 'no_validation';
+            $advanced = self::advancedBillingOptions($billing);
+            if ($advanced !== null) $shipment['advanced_options'] = $advanced;
+            else unset($shipment['advanced_options']);
             // Buy the exact package that was quoted: a Flat Rate rate
             // bought as a generic package would not be a Flat Rate label.
             $ratePkg = (string)($rate['package_type'] ?? $rate['package_code'] ?? '');
@@ -1791,16 +1950,22 @@ class ZenxPrintLabelsManager
             $carrierKey = self::carrierKey((string)($rate['service_type'] ?? $rate['service_code'] ?? ''),
                 (string)($rate['carrier_id'] ?? ''));
             $trackingUrl = self::trackingUrl($carrierKey, $tracking);
-            $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status,tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at) VALUES (" .
+            $billAcct = $billing['account'] ?? null;
+            $db->Execute("INSERT INTO " . self::table('zenx_labels') . " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status,tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at,billing_party,bill_to_carrier,bill_to_account_masked,bill_to_postal_code,bill_to_country_code) VALUES (" .
                 (int)$oID . ",'" . zen_db_input($labelId) . "','" . zen_db_input($shipmentId) . "','" .
                 zen_db_input((string)$rate['carrier_id']) . "','" . zen_db_input($carrierKey) . "','" .
                 zen_db_input($svcName) . "','" .
                 zen_db_input($tracking) . "'," . number_format($cost, 2, '.', '') . ",'USD','purchased','label_created','" .
                 zen_db_input($trackingUrl) . "','" .
                 zen_db_input(base64_encode($pdf)) . "','" . zen_db_input($idem) . "'," .
-                self::actorId() . ",NOW())");
+                self::actorId() . ",NOW(),'" .
+                zen_db_input(($billing['mode'] ?? '') === 'customer' ? $billing['party'] : 'store') . "','" .
+                zen_db_input($billAcct ? (string)$billAcct['carrier'] : '') . "','" .
+                zen_db_input($billAcct ? self::customerAccountMask($billAcct['account_number']) : '') . "','" .
+                zen_db_input($billAcct ? trim((string)($billAcct['postcode'] ?? '')) : '') . "','" .
+                zen_db_input($billAcct ? self::customerAccountCountryCode($billAcct['country'] ?? '') : '') . "')");
             $rowId = (int)$db->Insert_ID();
-            self::audit($oID, $rowId, 'buy', $svcName . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . ', ship-from ' . ($quote['origin_label'] ?? 'store') . (self::demoMode() ? ' (demo)' : ''));
+            self::audit($oID, $rowId, 'buy', $svcName . ' $' . number_format($cost, 2) . ' tracking ' . $tracking . ', ship-from ' . ($quote['origin_label'] ?? 'store') . ', billed ' . self::billingLabel($billing) . (self::demoMode() ? ' (demo)' : ''));
             unset($_SESSION['zenx_pl_quote_' . $oID]);
             unset($_SESSION['zenx_pl_balance_cache']);
 
@@ -1824,7 +1989,7 @@ class ZenxPrintLabelsManager
                 $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
                     ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
                 self::recordHistory($oID, $statusId,
-                    'Shipped: ' . $svcName . ' tracking ' . $tracking .
+                    'Shipped: ' . $svcName . ' tracking ' . $tracking . (($billing['mode'] ?? '') === 'customer' ? ' (billed to customer carrier account)' : '') .
                     ($trackingUrl !== '' ? ' ' . $trackingUrl : '') .
                     (self::demoMode() ? ' (DEMO label)' : ''),
                     $tracking, self::carrierSlot($carrierKey), $emailed ? 1 : 0);
@@ -1843,7 +2008,8 @@ class ZenxPrintLabelsManager
                     ($layout === '4x6' ? 'label-4x6-order-' : 'label-letter-order-') . $oID . '.pdf');
             }
             return ['ok' => true, 'message' => 'Label purchased: ' . $svcName . ' $' .
-                number_format($cost, 2) . ' tracking ' . $tracking . '. Use Reprint to print.'];
+                number_format($cost, 2) . ' billed to ' . self::billingLabel($billing) .
+                ', tracking ' . $tracking . '. Use Reprint to print.'];
         }
 
         if ($action === 'preview' || $action === 'reprint' || $action === 'void') {
@@ -1854,7 +2020,7 @@ class ZenxPrintLabelsManager
             if ($action === 'preview' || $action === 'reprint') {
                 $pdf = base64_decode((string)$r->fields['label_pdf']);
                 if ($pdf === '' && !self::demoMode() &&
-                    strpos((string)$r->fields['label_id'], 'demo-') !== 0 &&
+                    strpos((string)$r->fields['label_id'], 'demo-') !== 0 && strpos((string)$r->fields['label_id'], 'manual-') !== 0 &&
                     (string)$r->fields['label_id'] !== '') {
                     // Imported labels (bought on ShipStation website) may
                     // have no stored PDF; fetch + store it now.
@@ -1877,6 +2043,9 @@ class ZenxPrintLabelsManager
             }
             // void
             if ($r->fields['status'] === 'voided') return ['ok' => false, 'message' => 'Shipping Labels: already voided.'];
+            if (strpos((string)$r->fields['label_id'], 'manual-') === 0) {
+                return ['ok' => false, 'message' => 'Shipping Labels: this label was bought directly on the customer account, so void it with the carrier. It was not voided here.'];
+            }
             if (!self::demoMode() && strpos((string)$r->fields['label_id'], 'demo-') !== 0) {
                 $res = self::api('PUT', '/v2/labels/' . urlencode($r->fields['label_id']) . '/void');
                 if (!$res['ok']) return ['ok' => false, 'message' => 'Shipping Labels void failed: ' . $res['error']];
@@ -1885,7 +2054,146 @@ class ZenxPrintLabelsManager
             self::audit($oID, $rowId, 'void', (string)$r->fields['tracking_number']);
             return ['ok' => true, 'message' => 'Label voided: ' . $r->fields['tracking_number']];
         }
+
+        if ($action === 'manual_label' || $action === 'manual_freight' || $action === 'freight_worksheet') {
+            global $db;
+            $acct = self::customerAccountForOrder($oID);
+            if (!$acct) return ['ok' => false, 'message' => 'Shipping Labels: no customer shipping account is saved on this order.'];
+            if ($action === 'freight_worksheet') {
+                if ($acct['ship_type'] !== 'freight') {
+                    return ['ok' => false, 'message' => 'Shipping Labels: this order has a parcel account, not freight.'];
+                }
+                self::audit($oID, 0, 'freight_worksheet',
+                    $acct['carrier'] . ' account ' . self::customerAccountMask($acct['account_number']));
+                self::streamPdf(self::worksheetPdf(
+                    self::customerFreightWorksheetLines($oID, $data, $acct)),
+                    'freight-booking-worksheet-order-' . (int)$oID . '.pdf');
+            }
+            $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
+            if ($idem === '') return ['ok' => false, 'message' => 'Shipping Labels: missing idempotency key.'];
+            if (empty($_POST['confirm_customer_billing'])) {
+                return ['ok' => false, 'message' => 'Shipping Labels: confirm this was billed to the customer ' .
+                    $acct['carrier'] . ' account ' . self::customerAccountMask($acct['account_number']) . ' first.'];
+            }
+            $cost = max(0, round((float)($_POST['manual_cost'] ?? 0), 2));
+            if ($action === 'manual_label') {
+                if ($acct['ship_type'] !== 'parcel') {
+                    return ['ok' => false, 'message' => 'Shipping Labels: this order has a freight account, not parcel.'];
+                }
+                $existing = $db->Execute("SELECT * FROM " . self::table('zenx_labels') .
+                    " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+                if (!$existing->EOF) return ['ok' => true, 'message' =>
+                    'Customer-account label already recorded (tracking ' . $existing->fields['tracking_number'] . ').'];
+                $tracking = substr(trim((string)($_POST['manual_tracking'] ?? '')), 0, 128);
+                if ($tracking === '') return ['ok' => false, 'message' => 'Shipping Labels: enter the tracking number from the customer-account label.'];
+                $service = substr(trim((string)($_POST['manual_service'] ?? '')), 0, 128);
+                if ($service === '') $service = trim($acct['carrier'] . ' ' . (string)($acct['ship_option'] ?? ''));
+                $carrierKey = self::customerAccountCarrierKey($acct['carrier']);
+                $trackingUrl = self::trackingUrl($carrierKey, $tracking);
+                $db->Execute("INSERT INTO " . self::table('zenx_labels') .
+                    " (orders_id,label_id,shipment_id,carrier,carrier_code,service,tracking_number,cost,currency,status,tracking_status,tracking_url,label_pdf,idempotency_key,admin_id,created_at,billing_party,bill_to_carrier,bill_to_account_masked,bill_to_postal_code,bill_to_country_code) VALUES (" .
+                    (int)$oID . ",'manual-" . zen_db_input(substr(md5($idem), 0, 16)) . "','','" .
+                    zen_db_input($acct['carrier']) . "','" . zen_db_input($carrierKey) . "','" .
+                    zen_db_input($service) . "','" . zen_db_input($tracking) . "'," .
+                    number_format($cost, 2, '.', '') . ",'USD','purchased','label_created','" .
+                    zen_db_input($trackingUrl) . "','','" . zen_db_input($idem) . "'," .
+                    self::actorId() . ",NOW(),'customer_manual','" . zen_db_input($acct['carrier']) . "','" .
+                    zen_db_input(self::customerAccountMask($acct['account_number'])) . "','" .
+                    zen_db_input(trim((string)($acct['postcode'] ?? ''))) . "','" .
+                    zen_db_input(self::customerAccountCountryCode($acct['country'] ?? '')) . "')");
+                $rowId = (int)$db->Insert_ID();
+                self::audit($oID, $rowId, 'manual_customer_label', $service . ' tracking ' . $tracking .
+                    ', billed ' . $acct['carrier'] . ' account ' . self::customerAccountMask($acct['account_number']));
+                $emailed = false;
+                if (!empty($_POST['notify_tracking'])) {
+                    $emailed = self::sendTrackingEmail($oID, ['id' => $rowId, 'orders_id' => (int)$oID,
+                        'tracking_number' => $tracking, 'carrier_code' => $carrierKey,
+                        'service' => $service, 'tracking_url' => $trackingUrl,
+                        'estimated_delivery' => ''], 'shipped');
+                }
+                if (!empty($_POST['mark_shipped'])) {
+                    $statusId = (int)self::setting('shipped_status_id', '');
+                    if ($statusId <= 0) $statusId = self::detectShippedStatusId();
+                    $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
+                        ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
+                    self::recordHistory($oID, $statusId, 'Shipped: ' . $service . ' tracking ' . $tracking .
+                        ' (billed to customer carrier account)', $tracking,
+                        self::carrierSlot($carrierKey), $emailed ? 1 : 0);
+                }
+                return ['ok' => true, 'message' => 'Customer-account label recorded: ' . $service .
+                    ' tracking ' . $tracking . ', billed to ' . $acct['carrier'] . ' account ' .
+                    self::customerAccountMask($acct['account_number']) . '.'];
+            }
+            // manual_freight
+            if ($acct['ship_type'] !== 'freight') {
+                return ['ok' => false, 'message' => 'Shipping Labels: this order has a parcel account, not freight.'];
+            }
+            $existing = $db->Execute("SELECT * FROM " . self::table('zenx_freight_shipments') .
+                " WHERE idempotency_key='" . zen_db_input($idem) . "' LIMIT 1");
+            if (!$existing->EOF) return ['ok' => true, 'message' =>
+                'Customer-account freight already recorded (BOL ' . $existing->fields['bol_number'] . ').'];
+            $bol = substr(trim((string)($_POST['manual_bol'] ?? '')), 0, 64);
+            $pro = substr(trim((string)($_POST['manual_pro'] ?? '')), 0, 64);
+            $confirmation = substr(trim((string)($_POST['manual_confirmation'] ?? '')), 0, 64);
+            if ($bol === '' && $pro === '' && $confirmation === '') {
+                return ['ok' => false, 'message' => 'Freight: enter the BOL, PRO or pickup confirmation from the carrier booking.'];
+            }
+            $pickupDate = trim((string)($_POST['manual_pickup_date'] ?? ''));
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $pickupDate)) $pickupDate = self::nextWeekday();
+            $service = substr(trim((string)($_POST['manual_service'] ?? '')), 0, 128);
+            if ($service === '') $service = trim($acct['carrier'] . ' ' .
+                ((string)($acct['ship_option'] ?? '') !== '' ? $acct['ship_option'] : 'Standard LTL'));
+            $pdf = self::worksheetPdf(self::customerFreightWorksheetLines($oID, $data, $acct));
+            $details = ['manual_customer_account' => true, 'billing_party' => 'customer_manual',
+                'bill_to_carrier' => $acct['carrier'],
+                'bill_to_account_masked' => self::customerAccountMask($acct['account_number'])];
+            $db->Execute("INSERT INTO " . self::table('zenx_freight_shipments') .
+                " (orders_id,freight_shipment_id,shipment_id,offer_id,carrier_name,carrier_scac,service,cost,currency,status,bol_number,pro_number,confirmation_number,pickup_date,documents_json,bol_pdf,details_json,idempotency_key,admin_id,created_at,billing_party,bill_to_carrier,bill_to_account_masked,bill_to_postal_code,bill_to_country_code) VALUES (" .
+                (int)$oID . ",'manual-" . zen_db_input(substr(md5($idem), 0, 16)) . "','','','" .
+                zen_db_input($acct['carrier']) . "','','" . zen_db_input($service) . "'," .
+                number_format($cost, 2, '.', '') . ",'USD','booked','" . zen_db_input($bol) . "','" .
+                zen_db_input($pro) . "','" . zen_db_input($confirmation) . "','" . zen_db_input($pickupDate) .
+                "','[]','" . zen_db_input(base64_encode($pdf)) . "','" .
+                zen_db_input(json_encode($details)) . "','" . zen_db_input($idem) . "'," .
+                self::actorId() . ",NOW(),'customer_manual','" . zen_db_input($acct['carrier']) . "','" .
+                zen_db_input(self::customerAccountMask($acct['account_number'])) . "','" .
+                zen_db_input(trim((string)($acct['postcode'] ?? ''))) . "','" .
+                zen_db_input(self::customerAccountCountryCode($acct['country'] ?? '')) . "')");
+            $rowId = (int)$db->Insert_ID();
+            self::audit($oID, $rowId, 'manual_customer_freight', $service . ' BOL ' . $bol .
+                ' PRO ' . ($pro ?: 'pending') . ', billed ' . $acct['carrier'] . ' account ' .
+                self::customerAccountMask($acct['account_number']));
+            $tracking = $pro !== '' ? $pro : $bol;
+            $emailed = false;
+            if (!empty($_POST['notify_tracking']) && $tracking !== '') {
+                $emailed = self::sendTrackingEmail($oID, ['tracking_number' => $tracking,
+                    'carrier_code' => 'other', 'service' => $service . ' BOL ' . $bol,
+                    'tracking_url' => '', 'estimated_delivery' => ''], 'shipped');
+            }
+            if (!empty($_POST['mark_shipped'])) {
+                $statusId = (int)self::setting('shipped_status_id', '');
+                if ($statusId <= 0) $statusId = self::detectShippedStatusId();
+                $db->Execute("UPDATE " . TABLE_ORDERS . " SET orders_status=" . $statusId .
+                    ", last_modified=NOW() WHERE orders_id=" . (int)$oID);
+                self::recordHistory($oID, $statusId, 'Freight booked: ' . $service . ' BOL ' . $bol .
+                    ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
+                    ' (billed to customer carrier account)', $tracking, 4, $emailed ? 1 : 0);
+            }
+            return ['ok' => true, 'message' => 'Customer-account freight recorded: ' . $service .
+                ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ', billed to ' . $acct['carrier'] .
+                ' account ' . self::customerAccountMask($acct['account_number']) . '.'];
+        }
+
         if ($action === 'freight_quote') {
+            $custAcct = self::customerAccountForOrder($oID);
+            if ($custAcct && $custAcct['ship_type'] === 'freight' &&
+                (string)($_POST['freight_bill_mode'] ?? 'customer') !== 'store') {
+                return ['ok' => false, 'message' => 'Freight: this order is to bill the customer ' .
+                    $custAcct['carrier'] . ' account ' . self::customerAccountMask($custAcct['account_number']) .
+                    '. ShipStation/WWEX freight booking here bills the store provider account and has no customer-account billing field, so it is blocked. ' .
+                    'Print the booking worksheet, book third-party/collect with the carrier, then record BOL/PRO below. ' .
+                    'Only choose Store provider billing if the customer agreed to store billing.'];
+            }
             if (self::setting('freight_enabled', '1') !== '1') {
                 return ['ok' => false, 'message' => 'Freight booking is turned off in Tools > Shipping Labels settings.'];
             }
@@ -1941,6 +2249,12 @@ class ZenxPrintLabelsManager
         }
 
         if ($action === 'freight_book') {
+            $custAcct = self::customerAccountForOrder($oID);
+            if ($custAcct && $custAcct['ship_type'] === 'freight' &&
+                (string)($_POST['freight_bill_mode'] ?? 'customer') !== 'store') {
+                return ['ok' => false, 'message' => 'Freight booking blocked: it would bill the store provider account, not the customer ' .
+                    $custAcct['carrier'] . ' account. Book third-party/collect and record BOL/PRO, or deliberately choose Store provider billing and re-quote.'];
+            }
             global $db;
             $idem = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['idem'] ?? ''));
             if ($idem === '') return ['ok' => false, 'message' => 'Freight: missing idempotency key.'];
@@ -2016,7 +2330,7 @@ class ZenxPrintLabelsManager
                 }
             }
             $db->Execute("INSERT INTO " . self::table('zenx_freight_shipments') .
-                " (orders_id,freight_shipment_id,shipment_id,offer_id,carrier_name,carrier_scac,service,cost,currency,status,bol_number,pro_number,confirmation_number,pickup_date,documents_json,bol_pdf,details_json,idempotency_key,admin_id,created_at) VALUES (" .
+                " (orders_id,freight_shipment_id,shipment_id,offer_id,carrier_name,carrier_scac,service,cost,currency,status,bol_number,pro_number,confirmation_number,pickup_date,documents_json,bol_pdf,details_json,idempotency_key,admin_id,created_at,billing_party) VALUES (" .
                 (int)$oID . ",'" . zen_db_input($freightId) . "','" . zen_db_input($shipmentId) . "','" .
                 zen_db_input($offerId) . "','" . zen_db_input($carrierName) . "','" .
                 zen_db_input((string)($offer['carrier_scac'] ?? '')) . "','" . zen_db_input($service) . "'," .
@@ -2026,7 +2340,7 @@ class ZenxPrintLabelsManager
                 zen_db_input(base64_encode($pdf)) . "','" .
                 zen_db_input(json_encode(['form' => $fr['form'], 'delivery_type' => $fr['delivery_type'],
                     'accessorials' => $fr['accessorials'], 'ready_time' => $ready, 'close_time' => $close])) . "','" .
-                zen_db_input($idem) . "'," . self::actorId() . ",NOW())");
+                zen_db_input($idem) . "'," . self::actorId() . ",NOW(),'store')");
             $rowId = (int)$db->Insert_ID();
             self::audit($oID, $rowId, 'freight_book', $service . ' $' . number_format($cost, 2) .
                 ' BOL ' . $bol . ' PRO ' . ($pro ?: 'pending') . ' pickup ' . $pickupDate .
@@ -2085,6 +2399,10 @@ class ZenxPrintLabelsManager
                 self::streamPdf($pdf, 'bol-order-' . $oID . '.pdf');
             }
             if ($action === 'freight_refresh') {
+                if (strpos((string)$row['freight_shipment_id'], 'manual-') === 0) {
+                    return ['ok' => true, 'message' => 'Customer-account freight: BOL ' . $row['bol_number'] .
+                        ' PRO ' . ($row['pro_number'] ?: 'pending') . '. Tracking is with the carrier, not ShipStation.'];
+                }
                 if (self::demoMode() || strpos((string)$row['freight_shipment_id'], 'demo-') === 0) {
                     return ['ok' => true, 'message' => 'Demo freight shipment: BOL ' . $row['bol_number'] . ' PRO ' . $row['pro_number'] . ' (no API call).'];
                 }
@@ -2110,6 +2428,9 @@ class ZenxPrintLabelsManager
                     ', BOL ' . ($d['bol_number'] ?? $row['bol_number']) . ', PRO ' . (($d['pro_number'] ?? '') ?: 'pending') . '.'];
             }
             // freight_cancel
+            if (strpos((string)$row['freight_shipment_id'], 'manual-') === 0) {
+                return ['ok' => false, 'message' => 'Customer-account freight was booked directly with the carrier, so cancel it with the carrier. It was not cancelled here.'];
+            }
             if ($row['status'] === 'cancelled') return ['ok' => false, 'message' => 'Freight already cancelled.'];
             $pickupNote = '';
             if (!self::demoMode() && strpos((string)$row['freight_shipment_id'], 'demo-') !== 0) {
@@ -3201,6 +3522,72 @@ class ZenxPrintLabelsManager
         return ($code >= 200 && $code < 300 && strncmp($pdf, '%PDF', 4) === 0) ? $pdf : '';
     }
 
+
+    /** Letter-size booking worksheet (NOT a carrier label/BOL). */
+    private static function worksheetPdf(array $lines)
+    {
+        $esc = static function ($t) {
+            $t = preg_replace('/[^\x20-\x7E]/', '-', (string)$t);
+            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $t);
+        };
+        $content = ''; $y = 742;
+        foreach ($lines as $line) {
+            $size = (int)($line[0] ?? 11); $text = (string)($line[1] ?? '');
+            foreach (str_split($text, 92) ?: [''] as $part) {
+                $content .= ' BT /F1 ' . $size . ' Tf 42 ' . $y . ' Td (' . $esc($part) . ') Tj ET';
+                $y -= $size + 6;
+                if ($y < 42) break 2;
+            }
+        }
+        $objects = [
+            '<< /Type /Catalog /Pages 2 0 R >>',
+            '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+            '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>',
+            '<< /Length ' . strlen($content) . ' >> stream' . "\n" . $content . "\nendstream",
+        ];
+        $pdf = "%PDF-1.4\n"; $offsets = [];
+        foreach ($objects as $i => $obj) {
+            $offsets[] = strlen($pdf);
+            $pdf .= ($i + 1) . " 0 obj\n" . $obj . "\nendobj\n";
+        }
+        $xref = strlen($pdf);
+        $pdf .= "xref\n0 " . (count($objects) + 1) . "\n0000000000 65535 f \n";
+        foreach ($offsets as $off) $pdf .= sprintf("%010d 00000 n \n", $off);
+        $pdf .= "trailer << /Size " . (count($objects) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xref . "\n%%EOF";
+        return $pdf;
+    }
+    private static function customerFreightWorksheetLines($oID, array $data, array $acct)
+    {
+        $o = $data['order'];
+        $addr = static function ($name, $company, $street, $city, $state, $postcode, $country = '') {
+            return trim(implode(', ', array_filter([
+                trim((string)$name), trim((string)$company), trim((string)$street),
+                trim((string)$city), trim(trim((string)$state) . ' ' . trim((string)$postcode)),
+                trim((string)$country)])));
+        };
+        return [
+            [18, 'FREIGHT BOOKING WORKSHEET - NOT A BOL'],
+            [11, 'Order ' . (int)$oID . ' - book with the carrier/provider as THIRD-PARTY / COLLECT billing.'],
+            [11, 'Do not book through the store freight provider account unless the customer agrees to store billing.'],
+            [13, 'Bill to customer account'],
+            [11, 'Carrier: ' . $acct['carrier']],
+            [11, 'Account: ' . $acct['account_number']],
+            [11, 'Name: ' . ($acct['account_name'] ?? '')],
+            [11, 'Billing address: ' . $addr('', '', trim(($acct['street'] ?? '') . ' ' . ($acct['suburb'] ?? '')),
+                $acct['city'] ?? '', $acct['state'] ?? '', $acct['postcode'] ?? '', $acct['country'] ?? '')],
+            [11, 'Service requested: ' . (($acct['ship_option'] ?? '') !== '' ? $acct['ship_option'] : 'No preference')],
+            [13, 'Ship to'],
+            [11, $addr($o['delivery_name'] ?? '', $o['delivery_company'] ?? '',
+                $o['delivery_street_address'] ?? '', $o['delivery_city'] ?? '',
+                $o['delivery_state'] ?? '', $o['delivery_postcode'] ?? '', $o['delivery_country'] ?? '')],
+            [11, 'Phone: ' . ($o['customers_telephone'] ?? '') . '  Email: ' . ($o['customers_email_address'] ?? '')],
+            [13, 'After booking'],
+            [11, 'Enter BOL, PRO and pickup confirmation in Shipping Labels > Record customer-account freight booking.'],
+            [11, 'Give the driver the carrier BOL, not this worksheet.'],
+        ];
+    }
+
     private static function demoPdf($oID, $service, $tracking)
     {
         // True 4x6 portrait (288x432pt), same geometry as real
@@ -3416,6 +3803,15 @@ class ZenxPrintLabelsManager
             self::e($o['delivery_street_address'] . ', ' . $o['delivery_city'] . ', ' . $o['delivery_state'] . ' ' . $o['delivery_postcode']) .
             ($data['ship_method'] ? '<br>Customer chose: ' . self::e(strip_tags($data['ship_method'])) : '') . '</p>';
 
+        $custAcct = self::customerAccountForOrder($oID);
+        if ($custAcct) {
+            $h .= '<p style="border:2px solid #7c3aed;background:#f3efff;border-radius:8px;padding:10px 14px;font-size:15px;font-weight:700">' .
+                'Customer account order: bill ' . self::e($custAcct['carrier']) . ' account ' .
+                self::e(self::customerAccountMask($custAcct['account_number'])) . ' (' .
+                self::e($custAcct['ship_type'] === 'freight' ? 'Freight LTL' : 'Parcel') .
+                (!empty($custAcct['ship_option']) ? ', service requested: ' . self::e($custAcct['ship_option']) : '') .
+                '). No shipping was charged at checkout.</p>';
+        }
         if (self::isPoBox($o)) {
             $h .= '<p class="zenx-pl-lowwarn">PO Box address — UPS does not deliver to PO Boxes, so UPS rates are hidden. Use FedEx or USPS.</p>';
         }
@@ -3451,6 +3847,21 @@ class ZenxPrintLabelsManager
         $h .= '<small style="flex:0 0 100%">Rates and the label use this ship-from address. ' .
             'Add your own in Tools &gt; zenX Shipping Labels &gt; Ship-From; vendor locations come from your vendor origins. ' .
             'Changing ship-from after quoting means getting rates again.</small>';
+        if ($custAcct && $custAcct['ship_type'] === 'parcel') {
+            $quoteBillingMode = (string)($quote['billing_mode'] ?? 'customer');
+            $quoteBillingParty = (string)($quote['billing_party'] ?? 'third_party');
+            $h .= '<label style="flex:0 0 100%">Bill label to <select name="bill_mode">' .
+                '<option value="customer"' . ($quoteBillingMode === 'customer' ? ' selected' : '') . '>Customer ' .
+                self::e($custAcct['carrier']) . ' account ' . self::e(self::customerAccountMask($custAcct['account_number'])) . '</option>' .
+                '<option value="store"' . ($quoteBillingMode === 'store' ? ' selected' : '') . '>Store account (override — only if customer agreed)</option>' .
+                '</select></label>';
+            $h .= '<label>Billing type <select name="bill_party">' .
+                '<option value="third_party"' . ($quoteBillingParty === 'third_party' ? ' selected' : '') . '>Third-party billing</option>' .
+                '<option value="recipient"' . ($quoteBillingParty === 'recipient' ? ' selected' : '') . '>Recipient / collect billing</option>' .
+                '</select></label>';
+            $h .= '<small style="flex:0 0 100%">Customer billing shows only ' . self::e($custAcct['carrier']) .
+                ' services and sends ShipStation the account, billing postal code and country. The store ShipStation balance is not used for that label.</small>';
+        }
         $h .= '<label>Package type <select name="pkg_type" id="zenx-pl-pkg-type">';
         foreach (self::packageTypes() as $ptCode => $pt) {
             $h .= '<option value="' . self::e($ptCode) . '"' .
@@ -3546,12 +3957,15 @@ class ZenxPrintLabelsManager
             $h .= '</div>';
             $h .= '<div class="zenx-pl-buybar">';
             $h .= '<label>Exact cost $ <input type="number" step="0.01" name="confirm_amount" id="zenx-pl-amount" value="' . $selAmt . '" readonly style="width:90px"></label>';
-            $h .= '<label><input type="checkbox" name="confirm_cost" id="zenx-pl-confirm" value="1"> Yes, buy this label</label>';
+            $h .= '<label><input type="checkbox" name="confirm_cost" id="zenx-pl-confirm" value="1"> Yes, buy this label' .
+                (($quote['billing_mode'] ?? 'store') === 'customer'
+                    ? ' billed to ' . self::e($quote['billing_label'] ?? 'customer account') : '') . '</label>';
             $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark order shipped</label>';
             $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking to customer</label>';
             $h .= self::printLayoutPicker();
             $selRate = $rates[$selIdx];
-            $selLow = !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
+            $selLow = (($quote['billing_mode'] ?? 'store') !== 'customer') &&
+                !empty($selRate['_requires_funded']) && isset($selRate['_balance']) &&
                 $selRate['_balance'] !== null && (float)$selRate['_balance'] < (float)$selAmt;
             $h .= '<div class="zenx-pl-lowwarn" id="zenx-pl-lowwarn"' . ($selLow ? '' : ' style="display:none"') . '>' .
                 ($selLow ? 'ShipStation Balance $' . number_format((float)$selRate['_balance'], 2) .
@@ -3567,6 +3981,23 @@ class ZenxPrintLabelsManager
             $h .= '</form>';
         }
 
+        if ($custAcct && $custAcct['ship_type'] === 'parcel') {
+            $h .= '<details style="margin:14px 0;border:1px solid #b6c6d6;border-radius:8px;padding:10px 12px">';
+            $h .= '<summary style="font-weight:800;cursor:pointer">Bought it directly on the customer account? Record the label</summary>';
+            $h .= '<p style="color:#43586b">Use this when the carrier is not connected in ShipStation or the label was created on the carrier website. This records tracking only; it does not buy a label.</p>';
+            $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
+            $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+            $h .= '<input type="hidden" name="zenx_pl_action" value="manual_label">';
+            $h .= '<input type="hidden" name="idem" value="' . bin2hex(random_bytes(16)) . '">';
+            $h .= '<label>Service <input type="text" name="manual_service" value="' .
+                self::e(trim($custAcct['carrier'] . ' ' . (string)($custAcct['ship_option'] ?? ''))) . '"></label>';
+            $h .= '<label>Tracking number <input type="text" name="manual_tracking" required></label>';
+            $h .= '<label>Cost billed to customer $ <input type="number" step="0.01" min="0" name="manual_cost" value="0.00" style="width:100px"></label>';
+            $h .= '<label><input type="checkbox" name="confirm_customer_billing" value="1"> Yes, billed to customer account</label>';
+            $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark shipped</label>';
+            $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking</label>';
+            $h .= '<button type="submit" class="btn btn-primary">Record customer-account label</button></form></details>';
+        }
         } // end parcel label creator (hidden on shipped orders)
 
         // ---- Freight (LTL) booking ----
@@ -3586,8 +4017,36 @@ class ZenxPrintLabelsManager
             };
             $h .= '<hr style="border:0;border-top:2px solid #b6c6d6;margin:18px 0">';
             $h .= '<h3>Freight (LTL) Booking' . (self::demoMode() ? ' <span style="color:#b00">(DEMO - no real booking)</span>' : '') . '</h3>';
-            $h .= '<p style="margin:0 0 8px;color:#43586b">Pallet freight through your ShipStation freight provider (Worldwide Express/Unishippers). ' .
-                'Get rates, pick a carrier, confirm the exact cost, then book — BOL/pallet documents, PRO and pickup confirmation are saved here.</p>';
+            if ($custAcct && $custAcct['ship_type'] === 'freight') {
+                $h .= '<p class="zenx-pl-lowwarn">Customer freight account: ShipStation/WWEX booking below bills the store provider account, not the customer ' .
+                    self::e($custAcct['carrier']) . ' account. Use the booking worksheet + record BOL/PRO form below, unless the customer agreed to store billing.</p>';
+                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" style="margin:8px 0">';
+                $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+                $h .= '<input type="hidden" name="zenx_pl_action" value="freight_worksheet">';
+                $h .= '<button type="submit" class="btn btn-primary">Print customer-account booking worksheet</button></form>';
+                $h .= '<details open style="margin:10px 0;border:2px solid #7c3aed;border-radius:8px;padding:10px 12px">';
+                $h .= '<summary style="font-weight:800;cursor:pointer">Record customer-account freight booking</summary>';
+                $h .= '<p style="color:#43586b">Book third-party/collect with ' . self::e($custAcct['carrier']) .
+                    ' (or ask the freight provider to bill that account), then enter the carrier BOL/PRO here.</p>';
+                $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
+                $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
+                $h .= '<input type="hidden" name="zenx_pl_action" value="manual_freight">';
+                $h .= '<input type="hidden" name="idem" value="' . bin2hex(random_bytes(16)) . '">';
+                $h .= '<label>Service <input type="text" name="manual_service" value="' .
+                    self::e(trim($custAcct['carrier'] . ' ' . ((string)($custAcct['ship_option'] ?? '') !== '' ? $custAcct['ship_option'] : 'Standard LTL'))) . '"></label>';
+                $h .= '<label>BOL number <input type="text" name="manual_bol"></label>';
+                $h .= '<label>PRO number <input type="text" name="manual_pro"></label>';
+                $h .= '<label>Pickup confirmation <input type="text" name="manual_confirmation"></label>';
+                $h .= '<label>Pickup date <input type="date" name="manual_pickup_date" value="' . self::nextWeekday() . '"></label>';
+                $h .= '<label>Cost billed to customer $ <input type="number" step="0.01" min="0" name="manual_cost" value="0.00" style="width:100px"></label>';
+                $h .= '<label><input type="checkbox" name="confirm_customer_billing" value="1"> Yes, billed to customer account</label>';
+                $h .= '<label><input type="checkbox" name="mark_shipped" value="1" checked> Mark shipped</label>';
+                $h .= '<label><input type="checkbox" name="notify_tracking" value="1" checked> Email tracking</label>';
+                $h .= '<button type="submit" class="btn btn-primary">Record freight booking</button></form></details>';
+            } else {
+                $h .= '<p style="margin:0 0 8px;color:#43586b">Pallet freight through your ShipStation freight provider (Worldwide Express/Unishippers). ' .
+                    'Get rates, pick a carrier, confirm the exact cost, then book — BOL/pallet documents, PRO and pickup confirmation are saved here.</p>';
+            }
             if (self::isPoBox($o)) {
                 $h .= '<p class="zenx-pl-lowwarn">PO Box address — freight cannot deliver to a PO Box. Use Terminal pickup or a street address.</p>';
             }
@@ -3595,6 +4054,11 @@ class ZenxPrintLabelsManager
             $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels">';
             $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
             $h .= '<input type="hidden" name="zenx_pl_action" value="freight_quote">';
+            if ($custAcct && $custAcct['ship_type'] === 'freight') {
+                $h .= '<label style="flex:0 0 100%">Freight billing <select name="freight_bill_mode">' .
+                    '<option value="customer">Customer account — manual third-party/collect booking (provider booking blocked)</option>' .
+                    '<option value="store">Store provider account — override, bills the store</option></select></label>';
+            }
             $frOrigins = self::shipFromLocations($data);
             $frOriginSel = (string)$frVal('origin', self::freightDefaultOriginKey($data, $frOrigins));
             if (!isset($frOrigins[$frOriginSel])) $frOriginSel = 'store';
@@ -3650,6 +4114,7 @@ class ZenxPrintLabelsManager
                 $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" target="_blank" id="zenx-pl-freight-book-form">';
                 $h .= '<input type="hidden" name="securityToken" value="' . $token . '">';
                 $h .= '<input type="hidden" name="zenx_pl_action" value="freight_book">';
+                $h .= '<input type="hidden" name="freight_bill_mode" value="store">';
                 $h .= '<input type="hidden" name="idem" value="' . bin2hex(random_bytes(16)) . '">';
                 $h .= '<input type="hidden" name="print_now" value="1">';
                 $h .= '<div class="zenx-pl-rates">';
@@ -3693,17 +4158,20 @@ class ZenxPrintLabelsManager
                 return true;
             }));
             if ($freightRows) {
-                $h .= '<h4>Freight shipments for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Carrier</th><th>BOL</th><th>PRO</th><th>Pickup</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
+                $h .= '<h4>Freight shipments for this order</h4><table class="table table-condensed"><thead><tr><th>When</th><th>Carrier</th><th>BOL</th><th>PRO</th><th>Pickup</th><th>Cost</th><th>Billed to</th><th>Status</th><th></th></tr></thead><tbody>';
                 foreach ($freightRows as $row) {
                     $h .= '<tr><td>' . self::e(substr($row['created_at'], 0, 16)) . '</td><td>' . self::e($row['service']) .
                         '</td><td>' . self::e($row['bol_number']) . '</td><td>' . self::e($row['pro_number'] ?: 'pending') .
                         '</td><td>' . self::e($row['pickup_date']) . '</td><td>$' . number_format((float)$row['cost'], 2) .
+                        '</td><td>' . self::e(!empty($row['bill_to_account_masked'])
+                            ? trim(($row['bill_to_carrier'] ?? '') . ' ' . $row['bill_to_account_masked'])
+                            : 'Store') .
                         '</td><td>' . self::e($row['status']) . '</td><td class="zenx-pl-action-cell"><div class="zenx-pl-actions">';
                     $h .= '<form method="post" action="' . $formAction . '" target="_blank" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
                         '<input type="hidden" name="zenx_pl_action" value="freight_reprint">' .
                         '<input type="hidden" name="freight_row_id" value="' . (int)$row['id'] . '">' .
-                        '<button type="submit" class="btn btn-default btn-xs">Print BOL</button></form> ';
+                         '<button type="submit" class="btn btn-default btn-xs">' . (strpos((string)$row['freight_shipment_id'], 'manual-') === 0 ? 'Print worksheet' : 'Print BOL') . '</button></form> ';
                     $h .= '<form method="post" action="' . $formAction . '#zenx-print-labels" style="display:inline">' .
                         '<input type="hidden" name="securityToken" value="' . $token . '">' .
                         '<input type="hidden" name="zenx_pl_action" value="freight_refresh">' .
@@ -3747,7 +4215,7 @@ class ZenxPrintLabelsManager
             'Old Ty Package Tracker history still displays after Ty is disabled.</p>';
         if ($labels) {
             $h .= '<p style="margin:8px 0;padding:8px 10px;background:#fff8e6;border:1px solid #e6c87a;border-radius:6px;color:#5c4a12"><strong>Printing a label:</strong> pick a <strong>Print layout</strong>, then Preview/Reprint. <strong>4x6 label printer</strong> = original label. <strong>Letter</strong> layouts put the 4x6 label at actual size on letter paper — centered, top center, or top left — with a dashed cut guide. Print <strong>Actual size / 100%</strong>, <strong>Fit to page OFF</strong>, or it will stretch and misalign. Your layout choice is remembered.</p>';
-            $h .= '<table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Tracking status</th><th>ETA</th><th>Cost</th><th>Status</th><th></th></tr></thead><tbody>';
+            $h .= '<table class="table table-condensed"><thead><tr><th>When</th><th>Service</th><th>Tracking</th><th>Tracking status</th><th>ETA</th><th>Cost</th><th>Billed to</th><th>Status</th><th></th></tr></thead><tbody>';
             foreach ($labels as $lab) {
                 $labKey = (string)($lab['carrier_code'] ?? self::carrierKey($lab['service'] ?? ''));
                 $labUrl = self::trackingUrl($labKey, (string)$lab['tracking_number'], (string)($lab['tracking_url'] ?? ''));
@@ -3762,6 +4230,9 @@ class ZenxPrintLabelsManager
                     (!empty($lab['tracking_checked_at']) ? '<br><small>Checked ' . self::e(substr((string)$lab['tracking_checked_at'], 0, 16)) . '</small>' : '') .
                     '</td><td>' . self::e(substr((string)($lab['estimated_delivery'] ?? ''), 0, 10)) .
                     '</td><td>$' . number_format((float)$lab['cost'], 2) .
+                    '</td><td>' . self::e(!empty($lab['bill_to_account_masked'])
+                        ? trim(($lab['bill_to_carrier'] ?? '') . ' ' . $lab['bill_to_account_masked'])
+                        : 'Store') .
                     '</td><td>' . self::e($lab['status']) .
                     (!empty($lab['customer_notified_at']) ? '<br><small>Emailed ' . self::e(substr((string)$lab['customer_notified_at'], 0, 10)) . '</small>' : '') .
                     '</td><td class="zenx-pl-action-cell"><div class="zenx-pl-actions">';

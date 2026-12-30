@@ -35,6 +35,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!empty($_POST['clear_api_key'])) ZenxPrintLabelsManager::setSetting('shipstation_api_key', '');
     ZenxPrintLabelsManager::setSetting('demo_mode', !empty($_POST['demo_mode']) ? '1' : '0');
     ZenxPrintLabelsManager::setSetting('freight_enabled', !empty($_POST['freight_enabled']) ? '1' : '0');
+    ZenxPrintLabelsManager::setSetting('customer_account_billing', !empty($_POST['customer_account_billing']) ? '1' : '0');
     foreach (['tracking_enabled','tracking_email_shipped','tracking_email_delivered',
               'tracking_email_exception','tracking_auto_refresh'] as $tf) {
         ZenxPrintLabelsManager::setSetting($tf, !empty($_POST[$tf]) ? '1' : '0');
@@ -133,7 +134,7 @@ html[data-theme="dark"] .zxpl .zxpl-tab.active,body.dark .zxpl .zxpl-tab.active{
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zxpl" id="zxplWrap">
-<h1>zenX Shipping Labels <span class="zxpl-badge">v1.0.12</span></h1>
+<h1>zenX Shipping Labels <span class="zxpl-badge">v1.0.14</span></h1>
 <div class="zxpl-badges">
 <span class="zxpl-badge <?php echo ZenxPrintLabelsManager::demoMode() ? 'warn' : 'on'; ?>">Demo mode <?php echo ZenxPrintLabelsManager::demoMode() ? 'ON' : 'off'; ?></span>
 <span class="zxpl-badge <?php echo ZenxPrintLabelsManager::setting('shipstation_api_key','') !== '' ? 'on' : 'off'; ?>">API key <?php echo ZenxPrintLabelsManager::setting('shipstation_api_key','') !== '' ? 'configured' : 'not saved here'; ?></span>
@@ -173,6 +174,8 @@ Enter your ShipStation v2 API key below, or it will use the key from zenX Shippi
 <h2 class="zxpl-sec">General &amp; API</h2>
 <div class="zxpl-row"><div class="zxpl-label">Demo mode<span class="zxpl-help">Mock rates + demo PDF, no real purchase and no ShipStation call.</span></div>
 <div class="zxpl-field"><label><input type="checkbox" name="demo_mode" value="1"<?php echo ZenxPrintLabelsManager::demoMode() ? ' checked' : ''; ?>> Demo mode (mock rates + demo PDF, no real purchase)</label></div></div>
+<div class="zxpl-row"><div class="zxpl-label">Customer-account billing<span class="zxpl-help">When zenX Ship With Customer Account saved a carrier account on the order, parcel labels default to billing that account through ShipStation third-party/recipient billing. Customer freight accounts get a booking worksheet and BOL/PRO record form; provider freight booking is blocked because it would bill the store.</span></div>
+<div class="zxpl-field"><label><input type="checkbox" name="customer_account_billing" value="1"<?php echo ZenxPrintLabelsManager::setting('customer_account_billing','1')==='1' ? ' checked' : ''; ?>> Bill customer carrier accounts from Shipping Labels</label></div></div>
 <div class="zxpl-row"><div class="zxpl-label">ShipStation v2 API key<span class="zxpl-help">Leave blank to keep the saved key. Tick Clear to remove it.</span></div>
 <div class="zxpl-field"><input type="password" name="shipstation_api_key" size="50" value="" autocomplete="off" placeholder="<?php echo ZenxPrintLabelsManager::setting('shipstation_api_key','') !== '' ? 'Configured — leave blank to keep' : 'Paste v2 API key'; ?>">
 <label><input type="checkbox" name="clear_api_key" value="1"> Clear saved key</label></div></div>

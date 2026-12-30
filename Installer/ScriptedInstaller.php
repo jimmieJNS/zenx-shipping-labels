@@ -126,7 +126,7 @@ class ScriptedInstaller extends ScriptedInstallBase
         }
         parent::executeInstall();
     }
-    protected function executeUpgrade($oldVersion)
+    protected function executeUpgrade($oldVersion = null)
     {
         $this->migrateRenamedPlugin();
         $this->registerRenamedAdminPage();
