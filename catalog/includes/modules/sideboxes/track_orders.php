@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
  * zenX Shipping Labels — Track Orders sidebox.
  * Same box name Ty Package Tracker used (track_orders), so the existing

@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /** zenX Shipping Labels — Track Orders sidebox template. GPL v2.0 */
 $content = '<div id="' . str_replace('_', '-', $box_id . 'Content') . '" class="sideBoxContent">' . "\n";
 $content .= '<ul class="orderHistList">' . "\n";

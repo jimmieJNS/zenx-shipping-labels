@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /** zenX Shipping Labels observer. @license GNU General Public License v2.0 */
 class zcObserverZenxPrintLabels extends base
 {

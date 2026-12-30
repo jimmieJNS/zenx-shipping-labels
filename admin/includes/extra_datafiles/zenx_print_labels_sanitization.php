@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
  * Register this plugin's admin POST fields with Zen Cart's
  * AdminRequestSanitizer.

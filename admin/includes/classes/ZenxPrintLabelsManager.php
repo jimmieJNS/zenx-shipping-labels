@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
  * zenX Shipping Labels manager.
  * Buy & print ShipStation API v2 parcel labels AND book LTL freight

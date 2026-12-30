@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && !is_file('includes/application_top.php')) { die('Illegal Access'); }
 /**
  * zenX Shipping queue — ShipStation-style ready-to-ship queue.
  * Lists orders awaiting shipment; clicking Ship opens the full
@@ -92,7 +93,7 @@ html[data-theme="dark"] .zxpl .zxpl-shipped,body.dark .zxpl .zxpl-shipped{backgr
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zxpl">
-<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.14</span></h1>
+<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.15</span></h1>
 
 <?php if ($oID > 0) {
     $data = ZenxPrintLabelsManager::orderData($oID);

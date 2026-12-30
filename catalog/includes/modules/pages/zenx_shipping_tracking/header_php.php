@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
  * zenX Shipping Labels — tracking poll + ShipStation webhook endpoint.
  *   GET  ?main_page=zenx_shipping_tracking&mode=poll&token=SECRET
