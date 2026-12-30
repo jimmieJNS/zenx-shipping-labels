@@ -93,7 +93,7 @@ html[data-theme="dark"] .zxpl .zxpl-shipped,body.dark .zxpl .zxpl-shipped{backgr
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zxpl">
-<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.15</span></h1>
+<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.16</span></h1>
 
 <?php if ($oID > 0) {
     $data = ZenxPrintLabelsManager::orderData($oID);

@@ -135,7 +135,7 @@ html[data-theme="dark"] .zxpl .zxpl-tab.active,body.dark .zxpl .zxpl-tab.active{
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zxpl" id="zxplWrap">
-<h1>zenX Shipping Labels <span class="zxpl-badge">v1.0.15</span></h1>
+<h1>zenX Shipping Labels <span class="zxpl-badge">v1.0.16</span></h1>
 <div class="zxpl-badges">
 <span class="zxpl-badge <?php echo ZenxPrintLabelsManager::demoMode() ? 'warn' : 'on'; ?>">Demo mode <?php echo ZenxPrintLabelsManager::demoMode() ? 'ON' : 'off'; ?></span>
 <span class="zxpl-badge <?php echo ZenxPrintLabelsManager::setting('shipstation_api_key','') !== '' ? 'on' : 'off'; ?>">API key <?php echo ZenxPrintLabelsManager::setting('shipstation_api_key','') !== '' ? 'configured' : 'not saved here'; ?></span>

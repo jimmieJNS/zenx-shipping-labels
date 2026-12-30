@@ -39,7 +39,7 @@ from the Zen Cart admin order-edit page — no need to open ShipStation.
 ## Install
 
 1. Copy the `ZenxPrintLabels` folder from the zip into `zc_plugins/`
-   (so the files sit at `zc_plugins/ZenxPrintLabels/v1.0.15/…`).
+   (so the files sit at `zc_plugins/ZenxPrintLabels/v1.0.16/…`).
 2. Admin > Modules > Plugin Manager > install **zenX Shipping Labels**.
 3. Tools > zenX Shipping Labels: enter your ShipStation v2 API key and
    ship-from address, check allowed admin profiles.
@@ -140,7 +140,7 @@ preserved.
 
 ## Upgrading from v1.0.1 or earlier (plugin renamed in v1.0.2)
 
-v1.0.2 ships under the new plugin folder `ZenxPrintLabels` (earlier releases used a different folder name). Upload `zc_plugins/ZenxPrintLabels/v1.0.15/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Shipping Labels page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. The tracking endpoint is now `index.php?main_page=zenx_shipping_tracking`; webhooks/pollers registered under the old page name keep working through a legacy alias page shipped in this package, and re-registering webhooks from the admin page moves them to the new URL. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
+v1.0.2 ships under the new plugin folder `ZenxPrintLabels` (earlier releases used a different folder name). Upload `zc_plugins/ZenxPrintLabels/v1.0.16/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Shipping Labels page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. The tracking endpoint is now `index.php?main_page=zenx_shipping_tracking`; webhooks/pollers registered under the old page name keep working through a legacy alias page shipped in this package, and re-registering webhooks from the admin page moves them to the new URL. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
 
 ## Uninstall
 
@@ -213,3 +213,7 @@ store provider billing only when the customer agreed to that change.
 ## v1.0.15 (2026-12-30)
 
 - Direct-access guards: opening a plugin PHP file by its web address now shows "Illegal Access" instead of a server error.
+
+## v1.0.16 (2026-12-30)
+
+Branded shipped/delivered/exception tracking email: store name/address/phone header with navy title banner, order product table, track/order buttons; plain-text part unchanged. Tracking email now also respects the store SEND_EMAILS switch explicitly. No settings or data changes.
