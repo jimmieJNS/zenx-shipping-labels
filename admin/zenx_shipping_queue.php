@@ -46,15 +46,15 @@ $tabs = [
 .zxpl-card{background:var(--zx-card);color:var(--zx-text);border:1px solid var(--zx-border);border-radius:10px;padding:14px 16px;margin:0 0 14px}
 .zxpl-card p{color:var(--zx-text)}
 .zxpl-toolbar{position:sticky;top:0;z-index:30;background:var(--zx-card);border:1px solid var(--zx-border);border-radius:10px;padding:10px 12px;margin:0 0 14px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
-.zxpl-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
-.zxpl-tabs a{padding:7px 15px;border:1px solid var(--zx-accent);border-radius:999px;font-weight:700;text-decoration:none;color:var(--zx-accent);background:var(--zx-card)}
-.zxpl-tabs a:hover{background:var(--zx-head)}
-.zxpl-tabs a.active{background:var(--zx-accent);color:#fff}
-.zxpl-tabs .n{background:rgba(127,150,175,.25);border-radius:999px;padding:1px 8px;margin-left:6px}
 .zxpl-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0}
 .zxpl-tools input[type=text]{flex:1 1 240px;max-width:440px;padding:7px 10px;border:1px solid var(--zx-border);border-radius:8px;background:var(--zx-input);color:var(--zx-text)}
 .zxpl-cards{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
-.zxpl-stat{border:1px solid var(--zx-border);background:var(--zx-head);color:var(--zx-text);border-radius:10px;padding:8px 14px;min-width:118px}
+.zxpl-stat{display:block;flex:1 1 118px;border:1px solid var(--zx-border);background:var(--zx-head);color:var(--zx-text);border-radius:10px;padding:8px 14px;min-width:118px;text-decoration:none;cursor:pointer}
+.zxpl-stat:hover,.zxpl-stat:focus-visible{border-color:var(--zx-accent);text-decoration:none;color:var(--zx-text)}
+.zxpl-stat:focus-visible{outline:3px solid var(--zx-accent);outline-offset:2px}
+.zxpl-stat.active{background:var(--zx-accent);border-color:var(--zx-accent);color:#fff}
+.zxpl-stat.active span{color:#fff}
+@media (max-width:640px){.zxpl-stat{flex-basis:calc(50% - 8px);min-width:0}}
 .zxpl-stat b{display:block;font-size:18px;line-height:1.15}
 .zxpl-stat span{color:var(--zx-muted);font-size:12px;font-weight:700}
 .zxpl-badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:700;font-size:12px;border:1px solid var(--zx-border);background:var(--zx-head);color:var(--zx-text)}
@@ -75,7 +75,7 @@ $tabs = [
 .zxpl-muted{color:var(--zx-muted)}
 @media (prefers-color-scheme:dark){
 .zxpl{--zx-card:#232b35;--zx-text:#e8eef5;--zx-muted:#a9b8c7;--zx-border:#3d4c5e;--zx-head:#2b3644;--zx-accent:#5b9bd9;--zx-input:#1b222c}
-.zxpl-tabs a.active{background:#2f6fb3;color:#fff}
+.zxpl-stat.active{background:#2f6fb3;border-color:#2f6fb3}
 .zxpl-ready{background:#14301f;color:#7ee2a3}
 .zxpl-hold{background:#3a1712;color:#f3a49a}
 .zxpl-pickup{background:#3a2a12;color:#f5c177}
@@ -83,7 +83,7 @@ $tabs = [
 .zxpl-other{background:#2b3644;color:#c3d2e0}
 }
 html[data-theme="dark"] .zxpl,body.dark .zxpl{--zx-card:#232b35;--zx-text:#e8eef5;--zx-muted:#a9b8c7;--zx-border:#3d4c5e;--zx-head:#2b3644;--zx-accent:#5b9bd9;--zx-input:#1b222c}
-html[data-theme="dark"] .zxpl .zxpl-tabs a.active,body.dark .zxpl .zxpl-tabs a.active{background:#2f6fb3;color:#fff}
+html[data-theme="dark"] .zxpl .zxpl-stat.active,body.dark .zxpl .zxpl-stat.active{background:#2f6fb3;border-color:#2f6fb3;color:#fff}
 html[data-theme="dark"] .zxpl .zxpl-ready,body.dark .zxpl .zxpl-ready{background:#14301f;color:#7ee2a3}
 html[data-theme="dark"] .zxpl .zxpl-hold,body.dark .zxpl .zxpl-hold{background:#3a1712;color:#f3a49a}
 html[data-theme="dark"] .zxpl .zxpl-pickup,body.dark .zxpl .zxpl-pickup{background:#3a2a12;color:#f5c177}
@@ -93,7 +93,7 @@ html[data-theme="dark"] .zxpl .zxpl-shipped,body.dark .zxpl .zxpl-shipped{backgr
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zxpl">
-<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.16</span></h1>
+<h1><i class="fa fa-truck" aria-hidden="true"></i> Shipping <span class="zxpl-badge">v1.0.18</span></h1>
 
 <?php if ($oID > 0) {
     $data = ZenxPrintLabelsManager::orderData($oID);
@@ -135,19 +135,14 @@ html[data-theme="dark"] .zxpl .zxpl-shipped,body.dark .zxpl .zxpl-shipped{backgr
     }
 } else { ?>
 
-<div class="zxpl-cards">
+<nav class="zxpl-cards" aria-label="Shipping queue sections">
 <?php foreach ($tabs as $key => $label) { ?>
-<div class="zxpl-stat"><b><?php echo (int)($queue['counts'][$key] ?? 0); ?></b><span><?php echo zenx_ship_e($label); ?></span></div>
-<?php } ?>
-</div>
-
-<div class="zxpl-toolbar">
-<nav class="zxpl-tabs" aria-label="Shipping queue sections">
-<?php foreach ($tabs as $key => $label) { ?>
-<a class="<?php echo $filter === $key ? 'active' : ''; ?>"
-   href="<?php echo zen_href_link(FILENAME_ZENX_SHIPPING_QUEUE, 'filter=' . $key . ($search !== '' ? '&search=' . urlencode($search) : '')); ?>"><?php echo zenx_ship_e($label); ?><span class="n"><?php echo (int)($queue['counts'][$key] ?? 0); ?></span></a>
+<a class="zxpl-stat<?php echo $filter === $key ? ' active' : ''; ?>"<?php echo $filter === $key ? ' aria-current="page"' : ''; ?>
+   href="<?php echo zen_href_link(FILENAME_ZENX_SHIPPING_QUEUE, 'filter=' . $key . ($search !== '' ? '&search=' . urlencode($search) : '')); ?>"><b><?php echo (int)($queue['counts'][$key] ?? 0); ?></b><span><?php echo zenx_ship_e($label); ?></span></a>
 <?php } ?>
 </nav>
+
+<div class="zxpl-toolbar">
 <form class="zxpl-tools" method="get" action="<?php echo zen_href_link(FILENAME_ZENX_SHIPPING_QUEUE); ?>">
 <input type="hidden" name="cmd" value="<?php echo zenx_ship_e(FILENAME_ZENX_SHIPPING_QUEUE); ?>">
 <input type="hidden" name="filter" value="<?php echo zenx_ship_e($filter); ?>">
